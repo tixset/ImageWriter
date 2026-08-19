@@ -315,9 +315,9 @@ begin
 
       if Status.dwCurrentState = SERVICE_RUNNING then
       begin
-        MessageBox(0, 'ImageWriter Pro Service installed and started successfully.'#13#10
+        MessageBox(0, PChar('ImageWriter Pro Service installed and started successfully.'#13#10
           + 'For secure service access, restart ImageWriter from:'#13#10
-          + GuiPath,
+          + GuiPath),
           'Success', MB_OK or MB_ICONINFORMATION);
       end
       else
