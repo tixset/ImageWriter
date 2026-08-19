@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - UAC Elevation Helper Unit                                    }
 {                                                                              }
@@ -19,10 +19,6 @@
 
 unit ElevationHelper;
 
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
-
 interface
 
 uses
@@ -33,9 +29,6 @@ function IsUserAdmin: Boolean;
 
 // Check if process is elevated (Vista+)
 function IsProcessElevated: Boolean;
-
-// Launch process with elevated privileges
-function RunElevated(const AFileName, AParameters: string; AWaitForProcess: Boolean = False): Boolean;
 
 // Create unique pipe name for IPC
 function CreatePipeName(const APrefix: string): string;
@@ -126,41 +119,6 @@ begin
       end;
     finally
       CloseHandle(hToken);
-    end;
-  end;
-end;
-
-function RunElevated(const AFileName, AParameters: string; AWaitForProcess: Boolean = False): Boolean;
-var
-  sei: TShellExecuteInfo;
-  ExitCode: DWORD;
-begin
-  Result := False;
-  
-  FillChar(sei, SizeOf(sei), 0);
-  sei.cbSize := SizeOf(sei);
-  sei.Wnd := 0;
-  sei.fMask := SEE_MASK_FLAG_DDEWAIT or SEE_MASK_FLAG_NO_UI or SEE_MASK_NOCLOSEPROCESS;
-  sei.lpVerb := 'runas';
-  sei.lpFile := PChar(AFileName);
-  if AParameters <> '' then
-    sei.lpParameters := PChar(AParameters)
-  else
-    sei.lpParameters := nil;
-  sei.nShow := SW_SHOWNORMAL;
-  
-  Result := ShellExecuteEx(@sei);
-  if not Result then
-    Exit;
-  
-  if AWaitForProcess and (sei.hProcess <> 0) then
-  begin
-    try
-      WaitForSingleObject(sei.hProcess, INFINITE);
-      GetExitCodeProcess(sei.hProcess, ExitCode);
-      Result := (ExitCode = 0);
-    finally
-      CloseHandle(sei.hProcess);
     end;
   end;
 end;

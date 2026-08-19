@@ -323,7 +323,6 @@ var
 procedure LoadZLibDLL;
 var
   DLLPath: string;
-  ExePath: string;
   LastError: DWORD;
   ErrorMsg: array[0..1023] of Char;
 begin
@@ -335,10 +334,10 @@ begin
     ExtractZLibDLL;
   except
     on E: Exception do
-      ; // Continue, DLL might already exist or be in exe directory
+      ; // A previously installed protected copy may already exist
   end;
   
-  // Try AppData location first
+  // Load only from the administrator-protected library directory.
   DLLPath := GetZLibPath + 'zlib1.dll';
   if FileExists(DLLPath) then
   begin
@@ -347,33 +346,21 @@ begin
       LastError := GetLastError;
   end;
   
-  // If not found, try exe directory
   if ZLibHandle = 0 then
   begin
-    ExePath := ExtractFilePath(ParamStr(0)) + 'zlib1.dll';
-    if FileExists(ExePath) then
-    begin
-      ZLibHandle := LoadLibrary(PChar(ExePath));
-      if ZLibHandle = 0 then
-        LastError := GetLastError;
-    end;
-  end;
-  
-  if ZLibHandle = 0 then
-  begin
+    if LastError = 0 then
+      LastError := ERROR_FILE_NOT_FOUND;
     FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nil, LastError, 0, 
-                  ErrorMsg, SizeOf(ErrorMsg), nil);
+                  ErrorMsg, Length(ErrorMsg), nil);
     raise Exception.CreateFmt(
-      'Failed to load zlib1.dll. Tried:%s' + #13#10 +
-      '  1. %s%s' + #13#10 +
-      '  2. %s%s' + #13#10 +
+      'Failed to load zlib1.dll from the protected location:%s' + #13#10 +
+      '  %s%s' + #13#10 +
       'Windows Error %d: %s' + #13#10 +
       'Common causes:%s' + #13#10 +
       '  - DLL architecture mismatch (x86 vs x64)%s' + #13#10 +
       '  - Missing MSVC runtime (vcruntime140.dll)%s' + #13#10 +
       '  - File access denied (antivirus/permissions)',
       [#13#10, DLLPath, IfThen(FileExists(DLLPath), ' (exists)', ' (not found)'),
-       ExePath, IfThen(FileExists(ExePath), ' (exists)', ' (not found)'),
        LastError, Trim(string(ErrorMsg)), #13#10, #13#10, #13#10]);
   end;
     

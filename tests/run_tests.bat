@@ -6,7 +6,9 @@ REM   Copyright (c) 2024-2025 Anton Zelenov <tixset@gmail.com>
 REM   
 REM   Description:
 REM     Batch script to compile and run ImageWriter automated tests.
-REM     Requires Delphi 7 compiler (dcc32.exe) in PATH.
+REM     Requires Delphi 12 Athens compiler (dcc32.exe) in PATH.
+REM     Note: Delphi 12 Community Edition does not support command-line builds.
+REM     Open ImageWriterTests.dproj in Delphi IDE to compile.
 REM ******************************************************************************
 
 echo ================================================
@@ -18,7 +20,7 @@ REM Check if DCC32 is available
 where dcc32 >nul 2>&1
 if %errorlevel% neq 0 (
     echo ERROR: dcc32.exe not found in PATH
-    echo Please ensure Delphi 7 is installed and dcc32.exe is in your PATH
+    echo Please ensure Delphi 12 Athens is installed and dcc32.exe is in your PATH
     pause
     exit /b 1
 )

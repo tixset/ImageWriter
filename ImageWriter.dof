@@ -113,9 +113,9 @@ RootDir=
 IncludeVerInfo=1
 AutoIncBuild=0
 MajorVer=2
-MinorVer=2
+MinorVer=3
 Release=0
-Build=6
+Build=0
 Debug=0
 PreRelease=0
 Special=0
@@ -126,13 +126,13 @@ CodePage=1251
 [Version Info Keys]
 CompanyName=
 FileDescription=ImageWriter - Disk Image Writer
-FileVersion=2.2.0.6
+FileVersion=2.3.0.0
 InternalName=ImageWriter
 LegalCopyright=Copyright (c) 2024-2025 Anton Zelenov
 LegalTrademarks=
 OriginalFilename=ImageWriter.exe
 ProductName=ImageWriter
-ProductVersion=2.2.0.0
+ProductVersion=2.3.0.0
 Comments=
 LastCompiledTime=2026.01.05 18:35:53
 [HistoryLists\hlConditionals]

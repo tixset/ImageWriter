@@ -1,170 +1,68 @@
-# 🤝 Contributing to ImageWriter
+# Contributing to ImageWriter
 
-**First off, thank you for considering contributing to ImageWriter!** It's people like you that make ImageWriter such a great tool.
+Thank you for contributing. ImageWriter performs destructive low-level disk operations, so changes to device selection, IPC, service installation, archive handling, and verification require especially careful review.
 
-## 📜 Code of Conduct
+## Reporting issues
 
-This project and everyone participating in it is governed by respect and professionalism. By participating, you are expected to uphold this standard.
+Include the ImageWriter version, Windows version, edition (Standard or Pro), exact steps, expected and observed behavior, logs, and screenshots where useful. Report security vulnerabilities privately according to [SECURITY.md](SECURITY.md), not in a public issue.
 
-## 🐞 How Can I Contribute?
+## Development setup
 
-### 🐛 Reporting Bugs
+Requirements:
 
-Before creating bug reports, please check the existing issues to avoid duplicates. When you create a bug report, include as many details as possible:
+- Windows development environment;
+- Delphi 12 Athens (Embarcadero Studio 23.0), Win32 target;
+- Git with submodule support.
 
-- **Use a clear and descriptive title**
-- **Describe the exact steps to reproduce the problem**
-- **Provide specific examples**
-- **Describe the behavior you observed and what you expected**
-- **Include screenshots if possible**
-- **Specify your Windows version**
-- **Include the ImageWriter version you're using**
-
-### ✨ Suggesting Enhancements
-
-Enhancement suggestions are tracked as GitHub issues. When creating an enhancement suggestion:
-
-- **Use a clear and descriptive title**
-- **Provide a detailed description of the suggested enhancement**
-- **Explain why this enhancement would be useful**
-- **List examples of how it would be used**
-
-### 📥 Pull Requests
-
-- Fork the repository and create your branch from `master` or `main`
-- If you've added code, ensure it compiles with Delphi 7
-- Follow the existing code style (see [CODING_STYLE_GUIDE.md](docs/CODING_STYLE_GUIDE.md))
-- Add header comments to new units using the project template
-- Add tests for new functionality
-- Update CHANGELOG.md with your changes
-- Follow commit message conventions (see [COMMIT_CONVENTIONS.md](docs/COMMIT_CONVENTIONS.md))
-- Write clear, descriptive commit messages
-
-## 📝 Commit Message Conventions
-
-This project follows [Conventional Commits](https://www.conventionalcommits.org/) specification.
-
-**Format:** `<type>(<scope>): <subject>`
-
-**Examples:**
-```
-feat(archive): add ZIP support
-fix(device): handle access denied error
-docs(readme): update installation instructions
-test(validation): add path sanitization tests
-```
-
-See [COMMIT_CONVENTIONS.md](docs/COMMIT_CONVENTIONS.md) for detailed guidelines.
-
----
-
-## 🛠️ Development Setup
-
-### 💻 Prerequisites
-
-- Borland Delphi 7 or compatible compiler
-- Windows development environment
-- Basic knowledge of Pascal/Delphi
-
-### 🔨 Building the Project
+Clone and initialize dependencies:
 
 ```cmd
-build.bat
+git clone --recurse-submodules https://github.com/tixset/ImageWriter.git
+cd ImageWriter
+git submodule update --init --recursive
 ```
 
-This will compile both ImageWriter.exe and ImageWriterPro.exe.
+`lib/HtmlViewer/source/htmlview.pas` must exist before opening the GUI projects.
 
-### 📁 Project Structure
+Build from the Delphi IDE in this order:
 
-```
+1. `ImageWriter.dproj`
+2. `ImageWriterPro.dproj`
+3. `ImageWriterSvc.dproj`
+
+Delphi Community Edition does not provide a supported command-line build. The repository has no `build.bat`. See [BUILD_CONFIGURATION.md](BUILD_CONFIGURATION.md) for project options and output directories.
+
+## Project structure
+
+```text
 ImageWriter/
-├── src/              # Source code (.pas, .dfm files)
-│   └── managers/     # Business logic managers (37+ modules)
-├── resources/        # Resources (icons, manifests)
-├── docs/             # Documentation
-├── tests/            # Automated test suite (DUnit + PowerShell)
-├── lib/              # External libraries (zlib1.dll)
-├── *.dpr             # Delphi project files
-├── *.dof             # IDE project settings
-├── *.cfg             # Compiler configuration
-├── BUILD_CONFIGURATION.md  # Build instructions
-└── build.bat         # Build script
+├── ImageWriter*.dpr/.dproj   # Standard, Pro, and service projects
+├── src/                      # Core units and VCL forms
+│   ├── managers/             # 16 business-logic units
+│   └── studio/               # Hashing, RNG, and helper units
+├── resources/                # Manifests, icons, RC/RES files
+├── lib/HtmlViewer/           # Required Git submodule
+├── tests/                    # DUnit and PowerShell test sources
+└── docs/                     # User and technical documentation
 ```
 
-## 🎯 Coding Standards
+## Pull requests
 
-### 📄 Unit Headers
+- Branch from `main`.
+- Keep changes focused and preserve unrelated user work.
+- Follow the existing Pascal style and use `try..finally` for owned resources.
+- Add or update tests for behavioral changes.
+- Update current documentation and `CHANGELOG.md` for user-visible changes.
+- For privileged code, document the trust boundary and fail-closed behavior.
+- Do not claim a build or test passed unless the corresponding command actually ran.
+- Follow [COMMIT_CONVENTIONS.md](docs/COMMIT_CONVENTIONS.md).
 
-All new units should include a header comment:
+Before submitting, build all three projects in Delphi 12 and test on disposable removable media. Never use a system disk for destructive testing.
 
-```pascal
-{******************************************************************************}
-{                                                                              }
-{  ImageWriter - [Unit Purpose]                                               }
-{                                                                              }
-{  Copyright (c) 2024-2025 Anton Zelenov                                      }
-{  Based on dd for Windows by John Newbigin (http://chrysocome.net/dd)        }
-{                                                                              }
-{  This program is free software: you can redistribute it and/or modify       }
-{  it under the terms of the GNU General Public License as published by       }
-{  the Free Software Foundation, either version 3 of the License, or          }
-{  (at your option) any later version.                                        }
-{                                                                              }
-{  Description:                                                                }
-{    [Brief description of what this unit does]                               }
-{                                                                              }
-{******************************************************************************}
-```
+## Current test limitations
 
-### ✨ Code Style
+The repository contains useful test sources, but `tests/IPCIntegrationTests.pas` currently prevents the complete DUnit runner from compiling. GitHub workflows perform repository checks only; they are not a Delphi build/test pipeline. State exactly which individual checks you ran in the pull request.
 
-- Use meaningful variable and function names
-- Add comments for complex logic
-- Keep functions focused and manageable in size
-- Handle exceptions appropriately
-- Use try-finally blocks for resource management
+## License
 
-### 📝 Commit Messages
-
-- Use the present tense ("Add feature" not "Added feature")
-- Use the imperative mood ("Move cursor to..." not "Moves cursor to...")
-- Limit the first line to 72 characters or less
-- Reference issues and pull requests when relevant
-
-Example:
-```
-Add dynamic ZLib loading feature
-
-- Replace static imports with LoadLibrary/GetProcAddress
-- Add EnsureZLibAvailable function
-- Update documentation
-
-Fixes #123
-```
-
-## 🧪 Testing
-
-Before submitting a pull request:
-
-1. ✅ Test on multiple Windows versions if possible (7, 10, 11)
-2. 🔒 Test both elevated and non-elevated scenarios
-3. 💾 Test with various image formats (raw, .gz, .zip)
-4. 🔍 Verify no memory leaks or resource leaks
-5. 🖱️ Check that the UI responds properly
-
-## ❓ Questions?
-
-Feel free to open an issue with the label "question" if you have any questions about contributing.
-
-## 📜 License
-
-By contributing to ImageWriter, you agree that your contributions will be licensed under the GNU General Public License v3.0.
-
-## 👏 Attribution
-
-This project is based on [dd for Windows](http://www.chrysocome.net/dd) by John Newbigin. We acknowledge and appreciate the original work that made this project possible.
-
-## 📧 Contact
-
-**Project Maintainer:** Anton Zelenov (tixset@gmail.com)  
-**GitHub:** https://github.com/tixset/ImageWriter
+Contributions are licensed under GNU GPL v3.0. The project is based on dd for Windows by John Newbigin.

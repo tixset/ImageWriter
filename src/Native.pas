@@ -278,9 +278,6 @@ var
    NtQuerySymbolicLinkObject : NtQuerySymbolicLinkObject_t;
    NtCreateSymbolicLinkObject : NtCreateSymbolicLinkObject_t;
 
-threadvar
-   GetLastError : DWORD;
-
 function Setup : Boolean;
 
 // This is the Win32 function decleration
@@ -289,9 +286,6 @@ function NTCreateFile(lpFileName: PChar; dwDesiredAccess, dwShareMode: DWORD;
   lpSecurityAttributes: PSecurityAttributes; dwCreationDisposition, dwFlagsAndAttributes: DWORD;
   hTemplateFile: THandle): THandle;
 
-function NTReadFile2(hFile: THandle; Buffer : Pointer; nNumberOfBytesToRead: DWORD;
-    var lpNumberOfBytesRead: DWORD; lpOverlapped: POverlapped): BOOL;
-
 function GetDiskExtents(hFile: THandle; var Device : String; var Offset : Int64; var Len : Int64) : Boolean;
 function GetDiskSize(h : THandle) : Int64;
 function GetPartitionSize(h : THandle) : Int64;
@@ -299,7 +293,7 @@ function GetPartitionSize(h : THandle) : Int64;
 
 implementation
 
-uses Dialogs, SysUtils, LogUtils;
+uses SysUtils, LogUtils;
 
 var
    SetupComplete : Boolean;
@@ -328,7 +322,7 @@ begin
 
    if not Assigned(NtOpenFile) then
    begin
-      MessageDlg('Could not find NtOpenFile entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtOpenFile entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -336,7 +330,7 @@ begin
 
    if not Assigned(NtReadFile) then
    begin
-      MessageDlg('Could not find NtReadFile entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtReadFile entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -344,7 +338,7 @@ begin
 
    if not Assigned(RtlNtStatusToDosError) then
    begin
-      MessageDlg('Could not find RtlNtStatusToDosError entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find RtlNtStatusToDosError entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -352,7 +346,7 @@ begin
 
    if not Assigned(RtlInitUnicodeString) then
    begin
-      MessageDlg('Could not find RtlInitUnicodeString entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find RtlInitUnicodeString entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -360,7 +354,7 @@ begin
 
    if not Assigned(NtOpenDirectoryObject) then
    begin
-      MessageDlg('Could not find NtOpenDirectoryObject entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtOpenDirectoryObject entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -368,7 +362,7 @@ begin
 
    if not Assigned(NtQueryDirectoryObject) then
    begin
-      MessageDlg('Could not find NtQueryDirectoryObject entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtQueryDirectoryObject entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -376,7 +370,7 @@ begin
 
    if not Assigned(NtOpenSymbolicLinkObject) then
    begin
-      MessageDlg('Could not find NtOpenSymbolicLinkObject entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtOpenSymbolicLinkObject entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -384,7 +378,7 @@ begin
 
    if not Assigned(NtQuerySymbolicLinkObject) then
    begin
-      MessageDlg('Could not find NtQuerySymbolicLinkObject entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtQuerySymbolicLinkObject entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -392,7 +386,7 @@ begin
 
    if not Assigned(NtCreateSymbolicLinkObject) then
    begin
-      MessageDlg('Could not find NtCreateSymbolicLinkObject entry point in NTDLL.DLL', mtError, [mbOK], 0);
+      OutputDebugString('ImageWriter: Could not find NtCreateSymbolicLinkObject entry point in NTDLL.DLL');
       exit;
    end;
 
@@ -465,35 +459,7 @@ begin
    end;
 
    SetLastError(ErrorNo);
-   GetLastError := ErrorNo;
 
-end;
-
-function NTReadFile2(hFile: THandle; Buffer : Pointer; nNumberOfBytesToRead: DWORD;
-    var lpNumberOfBytesRead: DWORD; lpOverlapped: POverlapped): BOOL;
-var
-	Status : IO_STATUS_BLOCK;
-   R : NTSTATUS;
-
-   Offset : LARGE_NUMBER;
-   ErrorNo : DWORD;
-
-begin
-   Offset := 1024;
-   R := NtReadFile(hFile, 0, nil, nil, @Status, Buffer, nNumberOfBytesToRead, @Offset, nil);
-
-   ErrorNo := RtlNtStatusToDosError(R);
-   GetLastError := ErrorNo;
-
-   if NT_SUCCESS(R) then
-   begin
-      lpNumberOfBytesRead := Status.Information;
-      Result := True;
-   end
-   else
-   begin
-      Result := False;
-   end;
 end;
 
 function NativeDir(Dir : WideString; List : TStringList) : Boolean;

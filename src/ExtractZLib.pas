@@ -25,7 +25,7 @@ interface
 /// <summary>
 /// Get directory path where extracted DLLs are stored
 /// </summary>
-/// <returns>Path to %LOCALAPPDATA%\ImageWriter\ or fallback location</returns>
+/// <returns>Protected path under %ProgramData%\ImageWriter\Libraries\</returns>
 function GetLibraryPath: string;
 
 /// <summary>
@@ -56,31 +56,13 @@ procedure ExtractAllCompressionDLLs;
 implementation
 
 uses
-  Windows, SysUtils, Classes;
+  Windows, SysUtils, Classes, SecurityUtils;
 
-function GetFileSize64(const FileName: string): Int64; forward;
 procedure ExtractDLLFromResource(const ResourceName, FileName: string); forward;
 
 function GetLibraryPath: string;
-var
-  LocalAppData: array[0..MAX_PATH] of Char;
-  Len: Integer;
 begin
-  // Get %LOCALAPPDATA% path
-  Len := GetEnvironmentVariable('LOCALAPPDATA', LocalAppData, MAX_PATH);
-  
-  if Len = 0 then
-  begin
-    // Try APPDATA if LOCALAPPDATA not available
-    Len := GetEnvironmentVariable('APPDATA', LocalAppData, MAX_PATH);
-  end;
-  
-  if Len = 0 then
-    Result := ExtractFilePath(ParamStr(0))
-  else
-    Result := StrPas(LocalAppData);
-    
-  Result := IncludeTrailingPathDelimiter(Result) + 'ImageWriter\';
+  Result := GetProtectedLibraryPath;
 end;
 
 function GetZLibPath: string;
@@ -94,50 +76,30 @@ var
   ResStream: TResourceStream;
   DirPath: string;
   FullPath: string;
-  ExePath: string;
+  TempPath: string;
 begin
-  // Extract to AppData
   DirPath := GetLibraryPath;
-  if not DirectoryExists(DirPath) then
-    ForceDirectories(DirPath);
-    
+  if not EnsureProtectedDirectory(GetProtectedDataPath) or
+    not EnsureProtectedDirectory(DirPath) then
+    raise Exception.Create('Cannot secure compression library directory: ' + DirPath);
+
   FullPath := DirPath + FileName;
-  
-  // Check if DLL already exists and is valid
-  if FileExists(FullPath) and (GetFileSize64(FullPath) > 0) then
-    Exit; // Already extracted
-  
+  TempPath := FullPath + '.tmp.' + IntToStr(GetCurrentProcessId);
+
   try
-    // Try to extract from resource
     ResStream := TResourceStream.Create(HInstance, ResourceName, RT_RCDATA);
     try
-      ResStream.SaveToFile(FullPath);
+      ResStream.SaveToFile(TempPath);
     finally
       ResStream.Free;
     end;
-  except
-    on E: Exception do
-    begin
-      // If extraction fails, try to copy from exe directory
-      ExePath := ExtractFilePath(ParamStr(0)) + FileName;
-      if FileExists(ExePath) then
-      begin
-        try
-          Windows.CopyFile(PChar(ExePath), PChar(FullPath), False);
-        except
-          // Last resort: try lib/ subdirectory
-          ExePath := ExtractFilePath(ParamStr(0)) + 'lib\' + FileName;
-          if FileExists(ExePath) then
-          begin
-            try
-              Windows.CopyFile(PChar(ExePath), PChar(FullPath), False);
-            except
-              // Give up silently - DLL will be loaded from lib/ or exe directory
-            end;
-          end;
-        end;
-      end;
-    end;
+    if not MoveFileEx(PChar(TempPath), PChar(FullPath),
+      MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) then
+      raise Exception.Create('Cannot install compression library ' + FileName + ': ' +
+        SysErrorMessage(GetLastError));
+  finally
+    if FileExists(TempPath) then
+      DeleteFile(TempPath);
   end;
 end;
 
@@ -161,20 +123,6 @@ begin
   ExtractZLibDLL;
   ExtractBZip2DLL;
   ExtractLzmaDLL;
-end;
-
-function GetFileSize64(const FileName: string): Int64;
-var
-  Handle: THandle;
-  FindData: TWin32FindData;
-begin
-  Result := 0;
-  Handle := FindFirstFile(PChar(FileName), FindData);
-  if Handle <> INVALID_HANDLE_VALUE then
-  begin
-    Windows.FindClose(Handle);
-    Result := Int64(FindData.nFileSizeHigh) shl 32 or FindData.nFileSizeLow;
-  end;
 end;
 
 end.

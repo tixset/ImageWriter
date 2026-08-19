@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Logging Utilities Unit                                       }
 {                                                                              }
@@ -19,10 +19,6 @@
 
 unit LogUtils;
 
-{$IFDEF FPC}
-  {$MODE Delphi}
-{$ENDIF}
-
 interface
 
 uses
@@ -30,7 +26,7 @@ uses
 
 type
   // Log level enumeration
-  TLogLevel = (llDebug, llInfo, llWarning, llError, llCritical);
+  TLogLevel = (llDebug, llInfo, llWarning, llError);
 
   // Log callback signature
   TLogCallback = procedure(const Message: string; Level: TLogLevel) of object;
@@ -119,19 +115,10 @@ type
     class procedure Error(const Message: string);
     
     /// <summary>
-    /// Log critical error message (highest priority)
-    /// </summary>
-    /// <param name="Message">Critical error message</param>
-    /// <remarks>
-    /// Use for fatal errors that prevent continued operation.
-    /// </remarks>
-    class procedure Critical(const Message: string);
-    
-    /// <summary>
     /// Get string representation of log level
     /// </summary>
     /// <param name="Level">Log level to convert</param>
-    /// <returns>String name: DEBUG, INFO, WARNING, ERROR, CRITICAL</returns>
+    /// <returns>String name: DEBUG, INFO, WARNING, ERROR</returns>
     class function GetLogLevelName(Level: TLogLevel): string;
     
     /// <summary>
@@ -146,49 +133,6 @@ type
     /// <param name="FileName">Full path to log file</param>
     /// <param name="Enable">Enable or disable file logging</param>
     class procedure SetFileLogging(const FileName: string; Enable: Boolean);
-    
-    /// <summary>
-    /// Set minimum log level filter
-    /// </summary>
-    /// <param name="Level">Minimum level to log</param>
-    /// <remarks>
-    /// Messages below this level are discarded. Default is llDebug (all messages).
-    /// </remarks>
-    class procedure SetMinimumLevel(Level: TLogLevel);
-    
-    /// <summary>
-    /// Set maximum log file size before rotation
-    /// </summary>
-    /// <param name="SizeInBytes">Maximum file size in bytes</param>
-    /// <remarks>
-    /// Default is 10 MB. When exceeded, log file is rotated.
-    /// </remarks>
-    class procedure SetMaxFileSize(SizeInBytes: Int64);
-    
-    /// <summary>
-    /// Configure log file rotation
-    /// </summary>
-    /// <param name="Enable">Enable automatic rotation</param>
-    /// <param name="MaxFiles">Maximum number of backup files to keep (default 5)</param>
-    /// <remarks>
-    /// Rotated files are named: logfile.1.log, logfile.2.log, etc.
-    /// </remarks>
-    class procedure SetLogRotation(Enable: Boolean; MaxFiles: Integer = 5);
-    
-    /// <summary>
-    /// Get current log file size
-    /// </summary>
-    /// <returns>File size in bytes, or 0 if file doesn't exist</returns>
-    class function GetLogFileSize: Int64;
-    
-    /// <summary>
-    /// Manually trigger log file rotation
-    /// </summary>
-    /// <remarks>
-    /// Normally called automatically when file size exceeds MaxLogFileSize.
-    /// Safe to call manually for forced rotation.
-    /// </remarks>
-    class procedure RotateLogFile;
   end;
 
 var
@@ -196,10 +140,6 @@ var
   LogCallback: TLogCallback;
   LogToFile: Boolean;
   LogFileName: string;
-  MinimumLogLevel: TLogLevel;
-  MaxLogFileSize: Int64;
-  LogRotationEnabled: Boolean;
-  MaxRotationFiles: Integer;
 
 implementation
 
@@ -212,10 +152,6 @@ begin
   LogCallback := nil;
   LogToFile := EnableFileLog;
   LogUtils.LogFileName := LogFileName;
-  MinimumLogLevel := llDebug;  // Default: log everything
-  MaxLogFileSize := 10 * 1024 * 1024;  // Default: 10 MB
-  LogRotationEnabled := False;
-  MaxRotationFiles := 5;
   
   if LogToFile and (LogUtils.LogFileName <> '') then
   begin
@@ -241,10 +177,6 @@ var
   F: TextFile;
   LogLine: string;
 begin
-  // Filter by minimum level
-  if Level < MinimumLogLevel then
-    Exit;
-
   LogLine := Format('[%s] %s: %s', [FormatTimestamp, GetLogLevelName(Level), Message]);
   
   // Call callback if assigned
@@ -255,10 +187,6 @@ begin
   if LogToFile and (LogFileName <> '') then
   begin
     try
-      // Check if rotation is needed
-      if LogRotationEnabled and (GetLogFileSize >= MaxLogFileSize) then
-        RotateLogFile;
-      
       AssignFile(F, LogFileName);
       if FileExists(LogFileName) then
         Append(F)
@@ -300,11 +228,6 @@ begin
   Log(Message, llError);
 end;
 
-class procedure TLogUtils.Critical(const Message: string);
-begin
-  Log(Message, llCritical);
-end;
-
 class function TLogUtils.GetLogLevelName(Level: TLogLevel): string;
 begin
   case Level of
@@ -312,7 +235,6 @@ begin
     llInfo:     Result := 'INFO';
     llWarning:  Result := 'WARNING';
     llError:    Result := 'ERROR';
-    llCritical: Result := 'CRITICAL';
   else
     Result := 'UNKNOWN';
   end;
@@ -327,81 +249,6 @@ class procedure TLogUtils.SetFileLogging(const FileName: string; Enable: Boolean
 begin
   LogFileName := FileName;
   LogToFile := Enable;
-end;
-
-class procedure TLogUtils.SetMinimumLevel(Level: TLogLevel);
-begin
-  MinimumLogLevel := Level;
-end;
-
-class procedure TLogUtils.SetMaxFileSize(SizeInBytes: Int64);
-begin
-  if SizeInBytes > 0 then
-    MaxLogFileSize := SizeInBytes;
-end;
-
-class procedure TLogUtils.SetLogRotation(Enable: Boolean; MaxFiles: Integer);
-begin
-  LogRotationEnabled := Enable;
-  if MaxFiles > 0 then
-    MaxRotationFiles := MaxFiles;
-end;
-
-class function TLogUtils.GetLogFileSize: Int64;
-var
-  SearchRec: TSearchRec;
-begin
-  Result := 0;
-  if LogFileName = '' then
-    Exit;
-    
-  if FindFirst(LogFileName, faAnyFile, SearchRec) = 0 then
-  begin
-    Result := SearchRec.Size;
-    FindClose(SearchRec);
-  end;
-end;
-
-class procedure TLogUtils.RotateLogFile;
-var
-  i: Integer;
-  OldName, NewName: string;
-  BaseFileName, Extension: string;
-begin
-  if LogFileName = '' then
-    Exit;
-    
-  try
-    // Extract base name and extension
-    BaseFileName := ChangeFileExt(LogFileName, '');
-    Extension := ExtractFileExt(LogFileName);
-    
-    // Delete oldest backup if exists
-    if MaxRotationFiles > 0 then
-    begin
-      OldName := Format('%s.%d%s', [BaseFileName, MaxRotationFiles, Extension]);
-      if FileExists(OldName) then
-        DeleteFile(OldName);
-    end;
-    
-    // Rotate existing backups
-    for i := MaxRotationFiles - 1 downto 1 do
-    begin
-      OldName := Format('%s.%d%s', [BaseFileName, i, Extension]);
-      NewName := Format('%s.%d%s', [BaseFileName, i + 1, Extension]);
-      if FileExists(OldName) then
-        RenameFile(OldName, NewName);
-    end;
-    
-    // Rotate current log to .1
-    if FileExists(LogFileName) then
-    begin
-      NewName := Format('%s.1%s', [BaseFileName, Extension]);
-      RenameFile(LogFileName, NewName);
-    end;
-  except
-    // Silently ignore rotation errors
-  end;
 end;
 
 end.

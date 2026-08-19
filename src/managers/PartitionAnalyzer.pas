@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Partition Analyzer Unit                                      }
 {                                                                              }
@@ -19,17 +19,13 @@
 
 unit PartitionAnalyzer;
 
-{$IFDEF FPC}
-  {$MODE Delphi}
-{$ENDIF}
-
 interface
 
 uses
-  Windows, SysUtils, Classes, PartitionInfo;
+  Windows, SysUtils, Classes, PartitionInfo, LogUtils;
 
 type
-  TLogLevel = (llDebug, llInfo, llWarning, llError);
+  // TLogLevel is imported from LogUtils
   TLogCallback = procedure(S: string; Level: TLogLevel = llInfo) of object;
   
   TMBRPartitionEntry = packed record
@@ -90,7 +86,6 @@ type
     function GetPartitionTypeName(PartType: Byte): string;
     function GetGPTPartitionTypeName(const GUID: TGUID): string;
     function GetGPTAttributesString(Attributes: Int64): string;
-    function GUIDToString(const GUID: TGUID): string;
     
     // Main analysis method
     procedure ShowAllPartitions(const DevicePath: string; DiskSize: Int64);
@@ -208,13 +203,6 @@ begin
   // Check for ext2/3/4 - skip, requires reading multiple sectors
 end;
 
-function TPartitionAnalyzer.GUIDToString(const GUID: TGUID): string;
-begin
-  Result := Format('{%.8X-%.4X-%.4X-%.2X%.2X-%.2X%.2X%.2X%.2X%.2X%.2X}',
-    [GUID.D1, GUID.D2, GUID.D3, GUID.D4[0], GUID.D4[1], GUID.D4[2], GUID.D4[3],
-     GUID.D4[4], GUID.D4[5], GUID.D4[6], GUID.D4[7]]);
-end;
-
 function TPartitionAnalyzer.GetPartitionTypeName(PartType: Byte): string;
 begin
   case PartType of
@@ -274,7 +262,7 @@ function TPartitionAnalyzer.GetGPTPartitionTypeName(const GUID: TGUID): string;
 var
   GUIDStr: string;
 begin
-  GUIDStr := UpperCase(GUIDToString(GUID));
+  GUIDStr := UpperCase(SysUtils.GUIDToString(GUID));
   
   // Unused/Empty
   if GUIDStr = '{00000000-0000-0000-0000-000000000000}' then
@@ -501,7 +489,7 @@ begin
       Exit;
     end;
 
-    Log('GPT Disk GUID: ' + GUIDToString(GPTHeader.DiskGUID), llInfo);
+    Log('GPT Disk GUID: ' + SysUtils.GUIDToString(GPTHeader.DiskGUID), llInfo);
     Log('GPT partition slots: ' + IntToStr(GPTHeader.NumberOfPartitionEntries) + ' (max capacity)', llDebug);
 
     // Validate GPT header to prevent overflow
@@ -558,8 +546,8 @@ begin
       Log('', llInfo);
       Log(Format('Partition %d: "%s"', [validParts, PartName]), llInfo);
       Log(Format('  Type: %s', [GetGPTPartitionTypeName(GPTEntry.PartitionTypeGUID)]), llInfo);
-      Log(Format('  Type GUID: %s', [GUIDToString(GPTEntry.PartitionTypeGUID)]), llDebug);
-      Log(Format('  Partition GUID (PARTUUID): %s', [GUIDToString(GPTEntry.UniquePartitionGUID)]), llInfo);
+      Log(Format('  Type GUID: %s', [SysUtils.GUIDToString(GPTEntry.PartitionTypeGUID)]), llDebug);
+      Log(Format('  Partition GUID (PARTUUID): %s', [SysUtils.GUIDToString(GPTEntry.UniquePartitionGUID)]), llInfo);
       Log(Format('  Attributes: %s', [GetGPTAttributesString(GPTEntry.Attributes)]), llInfo);
       Log(Format('  Location: Start %s, Size %s', [BytesToHuman(PartStart), BytesToHuman(PartSize)]), llInfo);
       Log(Format('  LBA Range: %d - %d', [GPTEntry.StartingLBA, GPTEntry.EndingLBA]), llDebug);

@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Worker Mode Unit                                             }
 {                                                                              }
@@ -18,10 +18,6 @@
 {******************************************************************************}
 
 unit WorkerMode;
-
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
 
 interface
 
@@ -59,16 +55,6 @@ implementation
 
 uses
   ExtractZLib, GZipStream, ZLib, md5, sha256, BinFile, WorkerCommands;
-
-// Helper function for Delphi 7 compatibility (StrToInt64Def not available)
-function StrToInt64Def(const S: string; Default: Int64): Int64;
-begin
-  try
-    Result := StrToInt64(S);
-  except
-    Result := Default;
-  end;
-end;
 
 type
   TWorkerThread = class(TThread)
@@ -404,6 +390,7 @@ var
   Pipe: TIPCPipeServer;
   WorkerThread: TWorkerThread;
   WorkerMutex: THandle;
+  AuthError: string;
 begin
   Result := 1; // Error by default
   
@@ -427,6 +414,15 @@ begin
     try
       if not Pipe.WaitForConnection(30000) then
       begin
+        Exit;
+      end;
+
+      // The short-lived elevated worker only accepts a client running from the
+      // exact same executable path. This prevents an unrelated local binary from
+      // taking over a discovered pipe name and issuing privileged commands.
+      if not Pipe.AuthenticateClientExecutable(ParamStr(0), AuthError) then
+      begin
+        OutputDebugString(PChar('[WorkerMode] Rejected pipe client: ' + AuthError));
         Exit;
       end;
 

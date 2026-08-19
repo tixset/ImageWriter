@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Debug Utilities (DEPRECATED - use LogUtils instead)         }
 {                                                                              }
@@ -11,10 +11,6 @@
 {******************************************************************************}
 
 unit debug;
-
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
 
 // Legacy code - redirects to LogUtils for unified logging
 {$IFDEF DEBUG}

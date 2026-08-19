@@ -1,8 +1,4 @@
-unit persrc;
-
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
+﻿unit persrc;
 
 interface
 

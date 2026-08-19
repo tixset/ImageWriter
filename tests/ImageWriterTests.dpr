@@ -30,7 +30,13 @@ uses
   BatchLogHelperTests in 'BatchLogHelperTests.pas',
   ArchivePartitionReaderTests in 'ArchivePartitionReaderTests.pas',
   DeviceBenchmarkTests in 'DeviceBenchmarkTests.pas',
-  OperationUIHelperTests in 'OperationUIHelperTests.pas';
+  OperationUIHelperTests in 'OperationUIHelperTests.pas',
+  IPCIntegrationTests in 'IPCIntegrationTests.pas',
+  ServiceIPCTests in 'ServiceIPCTests.pas',
+  ArchiveIntegrationTests in 'ArchiveIntegrationTests.pas',
+  DeviceManagerTests in 'DeviceManagerTests.pas',
+  HashUtilsTests in 'HashUtilsTests.pas',
+  ValidationHelperTests in 'ValidationHelperTests.pas';
 
 begin
   WriteLn('==============================================');

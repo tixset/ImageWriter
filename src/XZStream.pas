@@ -322,8 +322,6 @@ end;
 procedure LoadLzmaDLL;
 var
   DLLPath: string;
-  ExePath: string;
-  LibPath: string;
   LastError: DWORD;
   ErrorMsg: array[0..1023] of Char;
 begin
@@ -336,7 +334,7 @@ begin
     // Continue, DLL might already exist
   end;
   
-  // Try AppData location first
+  // Load only from the administrator-protected library directory.
   LastError := 0;
   DLLPath := GetLibraryPath + 'liblzma.dll';
   if FileExists(DLLPath) then
@@ -346,43 +344,16 @@ begin
       LastError := GetLastError;
   end;
   
-  // If not found, try exe directory
   if LzmaHandle = 0 then
   begin
-    ExePath := ExtractFilePath(ParamStr(0)) + 'liblzma.dll';
-    if FileExists(ExePath) then
-    begin
-      LzmaHandle := LoadLibrary(PChar(ExePath));
-      if LzmaHandle = 0 then
-        LastError := GetLastError;
-    end;
-  end;
-  
-  // Try lib/ subdirectory
-  if LzmaHandle = 0 then
-  begin
-    LibPath := ExtractFilePath(ParamStr(0)) + 'lib\liblzma.dll';
-    if FileExists(LibPath) then
-    begin
-      LzmaHandle := LoadLibrary(PChar(LibPath));
-      if LzmaHandle = 0 then
-        LastError := GetLastError;
-    end;
-  end;
-  
-  if LzmaHandle = 0 then
-  begin
+    if LastError = 0 then
+      LastError := ERROR_FILE_NOT_FOUND;
     FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nil, LastError, 0, 
-                  ErrorMsg, SizeOf(ErrorMsg), nil);
+                  ErrorMsg, Length(ErrorMsg), nil);
     raise EXZError.CreateFmt(
-      'Failed to load liblzma.dll. Tried:' + #13#10 +
-      '  1. %s' + #13#10 +
-      '  2. %s' + #13#10 +
-      '  3. %s' + #13#10 +
-      'Windows Error %d: %s' + #13#10 +
-      'To enable XZ support, download liblzma.dll from:' + #13#10 +
-      'https://tukaani.org/xz/',
-      [DLLPath, ExePath, LibPath, LastError, Trim(string(ErrorMsg))]);
+      'Failed to load liblzma.dll from protected location %s.' + #13#10 +
+      'Windows Error %d: %s',
+      [DLLPath, LastError, Trim(string(ErrorMsg))]);
   end;
     
   @_lzma_stream_decoder := GetProcAddress(LzmaHandle, 'lzma_stream_decoder');

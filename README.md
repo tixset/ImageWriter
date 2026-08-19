@@ -2,8 +2,8 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078d4.svg)](https://www.microsoft.com/windows)
-[![Language](https://img.shields.io/badge/Language-Delphi%207-ee1f35.svg)](https://www.embarcadero.com/products/delphi)
-[![Version](https://img.shields.io/badge/version-2.2.0-blue)](https://github.com/tixset/ImageWriter/releases)
+[![Language](https://img.shields.io/badge/Language-Delphi%2012-ee1f35.svg)](https://www.embarcadero.com/products/delphi)
+[![Version](https://img.shields.io/badge/version-2.3.0-blue)](https://github.com/tixset/ImageWriter/releases)
 [![Status](https://img.shields.io/badge/Status-Active-success.svg)](https://github.com/tixset/ImageWriter)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
@@ -41,55 +41,39 @@ ImageWriter is a modernized and enhanced version of the dd for Windows utility, 
 
 ```
 ImageWriter/
-├── src/                   # Source code
-│   ├── *.pas, *.dfm      # Delphi modules and forms
-│   ├── managers/         # Business logic managers
-│   │   ├── ArchiveHandler.pas    # Archive format support
-│   │   ├── DeviceBenchmark.pas   # Performance testing
-│   │   ├── DeviceManager.pas     # Device operations
-│   │   └── ...          # Other manager modules
-│   └── studio/           # Helper modules
-│       ├── md5/          # MD5 hashing
-│       ├── random/       # Random number generator
-│       └── sha256/       # SHA-256 hashing
-├── tests/                 # Automated test suite
-│   ├── *.pas             # Test modules (DUnit)
-│   ├── ImageWriterTests.dpr  # Test runner
-│   ├── run_tests.bat     # Test execution script
-│   ├── *.ps1             # PowerShell integration tests
-│   └── README.md         # Test documentation
-├── docs/                  # Documentation
-│   ├── README.md         # Main documentation (English)
-│   ├── README.ru.md      # Documentation in Russian
-│   ├── CODING_STYLE_GUIDE.md   # Code style guidelines
-│   ├── COMMIT_CONVENTIONS.md   # Git commit standards
-│   └── ...              # Other documentation files
-├── resources/            # Application resources
-│   ├── *.rc             # Resource files
-│   └── *.RES            # Compiled resources
-├── lib/                  # External libraries
-│   └── zlib1.dll        # ZLib compression library
-├── LICENSE              # GNU GPL v3.0 license
-├── CHANGELOG.md         # Version history
-├── CONTRIBUTING.md      # Contribution guidelines
-├── CODE_OF_CONDUCT.md   # Community guidelines
-├── ROADMAP.md           # Development roadmap
-├── SECURITY.md          # Security policy
-├── BUILD_CONFIGURATION.md  # Build instructions (IDE + command-line)
-├── *.dpr                # Delphi project files
-├── *.dof                # Delphi IDE project settings
-├── *.cfg                # Compiler configuration (command-line)
-├── build.bat            # Build script
-└── .gitignore
-
+├── ImageWriter.dpr/.dproj       # Standard elevated application
+├── ImageWriterPro.dpr/.dproj    # Pro GUI using the Windows service
+├── ImageWriterSvc.dpr/.dproj    # LocalSystem service
+├── src/                         # Pascal units and VCL forms
+│   ├── MainForm.pas/.dfm        # Shared main form
+│   ├── IPCPipe.pas              # Bounded and authenticated named-pipe transport
+│   ├── ServiceIPC.pas           # Pro GUI service client
+│   ├── WorkerCommands.pas       # Privileged command implementation
+│   ├── SecurityUtils.pas        # Protected installation/data directories
+│   ├── managers/                # 16 business-logic units
+│   └── studio/                  # Hashing, RNG, and legacy helper units
+├── resources/                   # Manifests, icons, RC sources, and compiled RES files
+├── lib/
+│   ├── HtmlViewer/              # Git submodule required by the GUI projects
+│   └── README.md                # Compression DLL deployment notes
+├── tests/                       # DUnit sources and PowerShell test scripts
+├── docs/                        # English/Russian guides and technical notes
+├── assets/screenshots/          # Documentation images
+├── .github/workflows/           # Repository checks; no Delphi build runner
+├── BUILD_CONFIGURATION.md       # Canonical build instructions
+├── CONTRIBUTING.md              # Contribution guidelines
+├── SECURITY.md                  # Security policy
+├── CHANGELOG.md                 # Release history
+└── LICENSE                      # GNU GPL v3.0
 ```
 
 ## ✨ Features
 
+- 🌙 **Dark / Light Theme** - automatic theme switching following Windows system setting (VCL Styles)
 - 🖥️ **Graphical User Interface** - Easy-to-use Windows GUI
 - ⌨️ **Command-Line Interface (CLI)** - Console mode for automation and scripting
 - 💾 **Multiple Image Formats** - Support for raw, GZIP (.gz), ZIP (.zip), XZ, BZIP2, 7z, TAR
-- ✅ **Hash Verification** - MD5 and SHA-256 checksums for data integrity
+- ✅ **GUI Hash Verification** - MD5 and SHA-256 support in GUI workflows
 - 📊 **Partition Information** - Display MBR and GPT partition tables (even from archives!)
 - 🔒 **UAC Elevation** - Automatic privilege elevation on Vista and later
 - ⚡ **High Performance** - Optimized I/O operations with progress tracking
@@ -99,14 +83,18 @@ ImageWriter/
 - 📊 **Progress Tracking** - Real-time progress bar and status updates with ETA and speed
 - 🌐 **Network Shares** - Pro version supports network-mounted drives (UNC paths)
 - 🔄 **Dynamic Loading** - On-demand library loading for better startup performance
-- 📝 **Comprehensive Logging** - Detailed operation logs for troubleshooting
-- 🔧 **Clean Code Architecture** - Modular design with 37+ manager methods
-- ✅ **Automated Testing** - DUnit tests and PowerShell integration tests
+- 📝 **Comprehensive Logging** - Detailed operation logs with log rotation
+- 🔧 **Clean Code Architecture** - Modular design with 15+ manager modules
+- 🧪 **Test Sources** - DUnit and PowerShell tests are present; see the current limitations in `tests/README.md`
 - 🎯 **Active Development** - Recent refactoring and GitHub-ready infrastructure
-- 🛡️ **GitHub Ready** - Full CI/CD workflows, issue templates, security policy
+- 🛡️ **Repository Automation** - GitHub workflows perform structural checks; Delphi compilation requires a configured Windows runner or the IDE
 - 🔬 **Device Benchmarking** - Test disk performance with read/write benchmarks
 - 🏥 **Device Health Monitoring** - Automatic diagnostics with WMI, SMART, and partition validation
 - 🛡️ **Smart Safety Features** - Visual health indicators and write protection for critical devices
+- 🔄 **Settings Persistence** - Automatic save/load of BS, Count, Hash algorithm to INI file
+- 🔊 **Sound Notifications** - Audio feedback on operation completion
+- 📌 **Taskbar Progress** - Windows 7+ taskbar progress indication
+- 🎵 **Auto-eject** - Optional automatic device ejection after successful write
 
 ## 🚀 Quick Start
 
@@ -118,11 +106,17 @@ ImageWriter/
 
 ### Building from Source
 
+Initialize the HtmlViewer submodule after cloning:
+
 ```cmd
-build.bat
+git submodule update --init --recursive
 ```
 
-Requires: Borland Delphi 7 or compatible compiler
+Open the project in **Delphi 12 IDE** (Embarcadero Studio 23.0) and use **Project → Build All**.
+Build order: `ImageWriter.dproj` → `ImageWriterPro.dproj` → `ImageWriterSvc.dproj`.
+
+> **Note:** Delphi 12 Community Edition does not support command-line (`dcc32` / `msbuild`) compilation.
+> Use the IDE.
 
 ### Usage
 
@@ -136,28 +130,25 @@ Requires: Borland Delphi 7 or compatible compiler
 
 **Versions:**
 - **ImageWriter.exe** - Standard version for local drives
-- **ImageWriterPro.exe** - Extended version with network share support
+- **ImageWriterPro.exe** - Extended version with network share support and Windows Service
+- **ImageWriterSvc.exe** - Windows Service for privileged disk operations (used by Pro version)
+
+**Windows Service Setup (ImageWriter Pro, requires Administrator):**
+```cmd
+ImageWriterPro.exe --install
+```
+This installs and starts the service, enabling disk writes without UAC prompts.
+To remove: `ImageWriterPro.exe --uninstall`
 
 #### CLI Mode (Console)
+
+> **Current status:** device listing, help and version output are suitable for use. Destructive
+> CLI workflows are experimental: post-write verification, read hashing and archive creation have
+> known correctness defects documented in `CHANGELOG.md`. Prefer the GUI for disk operations.
 
 **List available devices:**
 ```cmd
 ImageWriter.exe --cli --list
-```
-
-**Write image to USB drive:**
-```cmd
-ImageWriter.exe --cli --write --device \\.\PhysicalDrive2 --file ubuntu.iso --verify
-```
-
-**Read device to compressed image:**
-```cmd
-ImageWriter.exe --cli --read --device E:\ --file backup.img.gz --hash md5
-```
-
-**Verify device against image:**
-```cmd
-ImageWriter.exe --cli --verify --device E:\ --file backup.img --hash sha256
 ```
 
 **Show help:**
@@ -165,39 +156,22 @@ ImageWriter.exe --cli --verify --device E:\ --file backup.img --hash sha256
 ImageWriter.exe --cli --help
 ```
 
-**CLI Options:**
-- `--device <path>` - Device path (e.g., `\\.\PhysicalDrive2` or `E:\`)
-- `--file <path>` - Image file (.img, .iso, .gz, .zip)
-- `--bs <size>` - Block size in bytes (default: 1048576)
-- `--count <n>` - Number of blocks to copy
-- `--hash <md5|sha256>` - Calculate hash after operation
-- `--verify` - Verify written data
-- `--force` - Skip safety checks (dangerous!)
-- `--quiet` - Suppress progress output
-
-See `ImageWriter.exe --cli --help` for complete documentation.
+Do not rely on `--hash` or post-write `--verify` until the open P1 issues in the changelog are fixed.
 
 ## 📖 Documentation
 
 Full documentation is available in the [docs/](docs/) directory:
 - [User Guide (EN)](docs/README.md)
 - [Руководство пользователя (RU)](docs/README.ru.md)
-- [Coding Style Guide](docs/CODING_STYLE_GUIDE.md)
+- [Commit Conventions](docs/COMMIT_CONVENTIONS.md)
+- [Device Health Features](docs/DEVICE_HEALTH_FEATURES.md)
 - [Contributing Guidelines](CONTRIBUTING.md)
 
 ## 🧪 Testing
 
-Run automated tests:
-
-```cmd
-cd tests
-run_tests.bat
-```
-
-Tests include:
-- **Unit Tests** - DUnit framework for core functionality
-- **Integration Tests** - PowerShell scripts for real-world scenarios
-- **GUI Automation** - UI testing via Windows Automation API
+The DUnit and PowerShell test sources are under `tests/`. The current DUnit runner has a known
+compilation defect in `IPCIntegrationTests.pas`, and the public GitHub workflows do not compile or
+execute the product. See [tests/README.md](tests/README.md) for safe, currently available checks.
 
 ## 🤝 Contributing
 
@@ -211,47 +185,20 @@ GNU General Public License v3.0 - see [LICENSE](LICENSE) for details.
 
 If you discover a security vulnerability, please see [SECURITY.md](SECURITY.md) for responsible disclosure guidelines.
 
-## 📚 Additional Documentation
-
-ImageWriter includes an automated test suite:
-
-```cmd
-cd tests
-run_tests.bat
-```
-
-**Safety Features:**
-- Tests ONLY on removable devices (USB drives)
-- NEVER tests on fixed disks
-- Automatic device type verification
-- Safe read-only operations
-
-See [tests/README.md](tests/README.md) for details.
-
 ## 🛠️ Technology Stack
 
-- **Delphi 7** (Borland Delphi Version 15.0)
+- **Delphi 12** (Embarcadero Studio 23.0)
 - **Win32 API** for low-level disk access
 - **Named Pipes** for IPC in Pro version
-- **ZLib** for compressed image support (dynamic loading)
-
-## 🤝 Contributing
-
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for details on our code of conduct and the process for submitting pull requests.
-
-**Additional Resources:**
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Security Policy](SECURITY.md)
-- [Development Roadmap](ROADMAP.md)
-
-## 📜 License
-
-This project is licensed under the GNU General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
+- **WMI** (Windows Management Instrumentation) for device info
+- **ZLib / BZip2 / XZ / LZMA** for compressed image support (dynamic loading)
+- **7-Zip** (external) for 7z/XZ/BZIP2 compression
 
 ## 🙏 Acknowledgments
 
 - **John Newbigin** - Original author of [dd for Windows](http://www.chrysocome.net/dd)
 - The ZLib team for the compression library
+- The 7-Zip team for the archiver
 - All contributors to this project
 
 ## 📞 Contact

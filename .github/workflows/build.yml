@@ -17,35 +17,27 @@ jobs:
       
     - name: Setup build environment
       run: |
-        echo "Setting up build environment for Delphi 7"
+        echo "Setting up build environment for Delphi 12 Athens"
         echo "Current directory: $PWD"
         
-    # Note: For actual Delphi 7 builds, you would need to:
-    # 1. Install Delphi 7 on the runner (or use a custom runner with Delphi pre-installed)
-    # 2. Or use Free Pascal Compiler (FPC) as an alternative
-    # 3. Or use a Docker container with Delphi
+    # Note: Automated compilation requires Delphi 12 Athens.
+    # Delphi Community Edition does not support command-line dcc32/msbuild builds.
+    # This workflow validates project structure and source integrity only.
     
     - name: Check project structure
       run: |
         Write-Host "Checking project structure..."
-        if (Test-Path "ImageWriter.dpr") {
+        if (Test-Path "ImageWriter.dproj") {
           Write-Host "✓ Main project file found"
         } else {
           Write-Host "✗ Main project file not found"
           exit 1
         }
         
-        if (Test-Path "src/mainform.pas") {
+        if (Test-Path "src/MainForm.pas") {
           Write-Host "✓ Source files found"
         } else {
           Write-Host "✗ Source files not found"
-          exit 1
-        }
-        
-        if (Test-Path "build.bat") {
-          Write-Host "✓ Build script found"
-        } else {
-          Write-Host "✗ Build script not found"
           exit 1
         }
         
@@ -88,7 +80,6 @@ jobs:
           resources/
           *.dpr
           *.dproj
-          build.bat
         retention-days: 30
         
     - name: Build summary

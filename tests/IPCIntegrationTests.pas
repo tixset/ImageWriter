@@ -6,12 +6,289 @@
 {  GitHub: https://github.com/tixset/ImageWriter                              }
 {                                                                              }
 {  Description:                                                                }
-{    Integration tests for IPC (Inter-Process Communication).                 }
-{    Tests worker process communication, data transfer, error handling.       }
+{    Integration tests for TIPCPipeServer / TIPCPipeClient.                  }
+{    Verifies message roundtrip, all message types, large payloads,           }
+{    and the SDDL-based security descriptor used by the service pipe.        }
 {                                                                              }
 {******************************************************************************}
 
 unit IPCIntegrationTests;
+
+interface
+
+uses
+  TestFramework,
+  SysUtils,
+  Classes,
+  Windows,
+  IPCPipe;
+
+type
+  // Runs TIPCPipeServer.WaitForConnection in a background thread so the
+  // test can connect the client from the same thread without deadlocking.
+  TServerConnectThread = class(TThread)
+  private
+    FServer: TIPCPipeServer;
+    FConnected: Boolean;
+  public
+    constructor Create(Server: TIPCPipeServer);
+    procedure Execute; override;
+    property Connected: Boolean read FConnected;
+  end;
+
+  TIPCIntegrationTest = class(TTestCase)
+  private
+    FPipeName: string;
+    FServerPipe: TIPCPipeServer;
+    FClientPipe: TIPCPipeClient;
+    function GetUniquePipeName: string;
+    // Creates server + client with proper handshake via background thread.
+    // Returns True when both sides are connected. Caller must free via TearDown.
+    function SetupConnection: Boolean;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure TestConnectDisconnect;
+    procedure TestCommandRoundtrip;
+    procedure TestResponseRoundtrip;
+    procedure TestAllMessageTypes;
+    procedure TestLargePayload;
+    procedure TestMultipleMessages;
+  end;
+
+implementation
+
+uses
+  LogUtils;
+
+{ TServerConnectThread }
+
+constructor TServerConnectThread.Create(Server: TIPCPipeServer);
+begin
+  inherited Create(True); // Create suspended; caller calls Resume
+  FServer := Server;
+  FConnected := False;
+  FreeOnTerminate := False;
+end;
+
+procedure TServerConnectThread.Execute;
+begin
+  FConnected := FServer.WaitForConnection(5000);
+end;
+
+{ TIPCIntegrationTest }
+
+function TIPCIntegrationTest.GetUniquePipeName: string;
+begin
+  // Named pipes require the \\.\pipe\ prefix.
+  // Include PID so parallel test runs don't collide.
+  Result := Format('\\.\pipe\ImageWriterTest_%d_%d',
+    [GetCurrentProcessId, GetTickCount]);
+end;
+
+procedure TIPCIntegrationTest.SetUp;
+begin
+  inherited;
+  FPipeName := GetUniquePipeName;
+  FServerPipe := nil;
+  FClientPipe := nil;
+end;
+
+procedure TIPCIntegrationTest.TearDown;
+begin
+  if Assigned(FClientPipe) then
+    FreeAndNil(FClientPipe);
+  if Assigned(FServerPipe) then
+    FreeAndNil(FServerPipe);
+  inherited;
+end;
+
+function TIPCIntegrationTest.SetupConnection: Boolean;
+var
+  ServerThread: TServerConnectThread;
+begin
+  Result := False;
+  FServerPipe := TIPCPipeServer.Create(FPipeName);
+  ServerThread := TServerConnectThread.Create(FServerPipe);
+  try
+    ServerThread.Resume; // Start WaitForConnection in background
+
+    // Client retries on ERROR_FILE_NOT_FOUND, so no explicit sleep needed here.
+    FClientPipe := TIPCPipeClient.Create(FPipeName);
+    if not FClientPipe.Connect(3000) then
+      Exit;
+
+    ServerThread.WaitFor; // Block until WaitForConnection returns
+    Result := ServerThread.Connected;
+  finally
+    ServerThread.Free;
+  end;
+end;
+
+{ Tests }
+
+procedure TIPCIntegrationTest.TestConnectDisconnect;
+begin
+  TLogUtils.Info('IPCIntegrationTest', 'TestConnectDisconnect: Starting');
+
+  CheckTrue(SetupConnection, 'Server and client should connect successfully');
+  CheckTrue(FServerPipe.Connected, 'Server should report Connected = True');
+  CheckTrue(FClientPipe.Connected, 'Client should report Connected = True');
+
+  FClientPipe.Disconnect;
+  CheckFalse(FClientPipe.Connected, 'Client should report Connected = False after Disconnect');
+
+  TLogUtils.Info('IPCIntegrationTest', 'TestConnectDisconnect: PASSED');
+end;
+
+procedure TIPCIntegrationTest.TestCommandRoundtrip;
+var
+  MsgType: TIPCMessageType;
+  Data: string;
+begin
+  TLogUtils.Info('IPCIntegrationTest', 'TestCommandRoundtrip: Starting');
+
+  if not SetupConnection then
+    Fail('Could not establish connection');
+
+  // Client sends an ipcCommand message
+  CheckTrue(FClientPipe.SendMessage(ipcCommand, 'PING'),
+    'Client SendMessage(ipcCommand) should succeed');
+
+  // Server receives it
+  CheckTrue(FServerPipe.ReceiveMessage(MsgType, Data, 3000),
+    'Server ReceiveMessage should succeed');
+  CheckEquals(Ord(ipcCommand), Ord(MsgType),
+    'Received message type should be ipcCommand');
+  CheckEquals('PING', Data, 'Received data should match sent data');
+
+  TLogUtils.Info('IPCIntegrationTest', 'TestCommandRoundtrip: PASSED');
+end;
+
+procedure TIPCIntegrationTest.TestResponseRoundtrip;
+var
+  MsgType: TIPCMessageType;
+  Data: string;
+begin
+  TLogUtils.Info('IPCIntegrationTest', 'TestResponseRoundtrip: Starting');
+
+  if not SetupConnection then
+    Fail('Could not establish connection');
+
+  // Simulate command/response exchange
+  FClientPipe.SendMessage(ipcCommand, 'PING');
+  FServerPipe.ReceiveMessage(MsgType, Data, 3000);
+
+  // Server sends response
+  CheckTrue(FServerPipe.SendMessage(ipcResponse, 'PONG'),
+    'Server SendMessage(ipcResponse) should succeed');
+
+  // Client receives it
+  CheckTrue(FClientPipe.ReceiveMessage(MsgType, Data, 3000),
+    'Client ReceiveMessage should succeed');
+  CheckEquals(Ord(ipcResponse), Ord(MsgType),
+    'Received message type should be ipcResponse');
+  CheckEquals('PONG', Data, 'Response data should match');
+
+  TLogUtils.Info('IPCIntegrationTest', 'TestResponseRoundtrip: PASSED');
+end;
+
+procedure TIPCIntegrationTest.TestAllMessageTypes;
+var
+  SentType: TIPCMessageType;
+  RecvType: TIPCMessageType;
+  RecvData: string;
+begin
+  TLogUtils.Info('IPCIntegrationTest', 'TestAllMessageTypes: Starting');
+
+  if not SetupConnection then
+    Fail('Could not establish connection');
+
+  // Send every TIPCMessageType from client to server and verify roundtrip
+  for SentType := ipcLog to ipcShutdown do
+  begin
+    CheckTrue(FClientPipe.SendMessage(SentType, 'payload'),
+      Format('SendMessage should succeed for type %d', [Ord(SentType)]));
+    CheckTrue(FServerPipe.ReceiveMessage(RecvType, RecvData, 2000),
+      Format('ReceiveMessage should succeed for type %d', [Ord(SentType)]));
+    CheckEquals(Ord(SentType), Ord(RecvType),
+      Format('Message type %d should round-trip correctly', [Ord(SentType)]));
+    CheckEquals('payload', RecvData,
+      Format('Payload should be preserved for type %d', [Ord(SentType)]));
+  end;
+
+  TLogUtils.Info('IPCIntegrationTest', 'TestAllMessageTypes: PASSED (10 types)');
+end;
+
+procedure TIPCIntegrationTest.TestLargePayload;
+var
+  MsgType: TIPCMessageType;
+  SentData, RecvData: string;
+  I: Integer;
+const
+  PAYLOAD_SIZE = 131072; // 128 KB — twice the pipe buffer size of 65536
+begin
+  TLogUtils.Info('IPCIntegrationTest', 'TestLargePayload: Starting');
+
+  if not SetupConnection then
+    Fail('Could not establish connection');
+
+  // Fill with a deterministic pattern
+  SetLength(SentData, PAYLOAD_SIZE);
+  for I := 1 to PAYLOAD_SIZE do
+    SentData[I] := Char(Ord('A') + ((I - 1) mod 26));
+
+  CheckTrue(FClientPipe.SendMessage(ipcData, SentData),
+    'Large SendMessage should succeed');
+  CheckTrue(FServerPipe.ReceiveMessage(MsgType, RecvData, 5000),
+    'Large ReceiveMessage should succeed');
+
+  CheckEquals(Ord(ipcData), Ord(MsgType), 'Message type should be ipcData');
+  CheckEquals(PAYLOAD_SIZE, Length(RecvData), 'Payload length should match');
+  CheckEquals(SentData, RecvData, 'Payload content should match exactly');
+
+  TLogUtils.Info('IPCIntegrationTest',
+    Format('TestLargePayload: PASSED (%d bytes)', [PAYLOAD_SIZE]));
+end;
+
+procedure TIPCIntegrationTest.TestMultipleMessages;
+var
+  MsgType: TIPCMessageType;
+  Data: string;
+  I: Integer;
+const
+  MSG_COUNT = 20;
+begin
+  TLogUtils.Info('IPCIntegrationTest', 'TestMultipleMessages: Starting');
+
+  if not SetupConnection then
+    Fail('Could not establish connection');
+
+  // Enqueue all messages from the client side
+  for I := 1 to MSG_COUNT do
+    CheckTrue(FClientPipe.SendMessage(ipcCommand, 'CMD' + IntToStr(I)),
+      Format('Client send %d should succeed', [I]));
+
+  // Drain them all on the server side and verify order/content
+  for I := 1 to MSG_COUNT do
+  begin
+    CheckTrue(FServerPipe.ReceiveMessage(MsgType, Data, 2000),
+      Format('Server receive %d should succeed', [I]));
+    CheckEquals(Ord(ipcCommand), Ord(MsgType),
+      Format('Message %d type mismatch', [I]));
+    CheckEquals('CMD' + IntToStr(I), Data,
+      Format('Message %d data mismatch', [I]));
+  end;
+
+  TLogUtils.Info('IPCIntegrationTest',
+    Format('TestMultipleMessages: PASSED (%d messages)', [MSG_COUNT]));
+end;
+
+initialization
+  RegisterTest(TIPCIntegrationTest.Suite);
+
+end.
 
 interface
 

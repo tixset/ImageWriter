@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - File Operations Unit                                         }
 {                                                                              }
@@ -18,10 +18,6 @@
 {******************************************************************************}
 
 unit FileOperations;
-
-{$IFDEF FPC}
-  {$MODE Delphi}
-{$ENDIF}
 
 interface
 
@@ -63,7 +59,7 @@ type
 implementation
 
 uses
-  NetShareAuth;
+  NetShareAuth, GZipStream;
 
 { TFileOperations }
 
@@ -228,14 +224,14 @@ end;
 
 class function TFileOperations.GetGZipComment(const FileName: string): string;
 begin
-  // GZIP doesn't have standard comment field
-  Result := '';
+  // Delegate to the full GZIP header parser in GZipStream.pas
+  Result := GZipStream.GetGZipComment(FileName);
 end;
 
 class function TFileOperations.GetZipComment(const FileName: string): string;
 begin
-  // TODO: Implement ZIP comment extraction
-  Result := '';
+  // Delegate to the End-of-Central-Directory scanner in GZipStream.pas
+  Result := GZipStream.GetZipComment(FileName);
 end;
 
 class function TFileOperations.EnsureNetworkShareAccess(const FilePath: string): Boolean;
