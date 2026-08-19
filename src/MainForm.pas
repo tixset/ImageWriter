@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Main Form Unit                                               }
 {                                                                              }
@@ -19,23 +19,26 @@
 
 unit MainForm;
 
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
-
 interface
 
 uses
   Windows, Messages, SysUtils, StrUtils, Variants, Classes, Graphics, Controls,
   Forms, Dialogs, StdCtrls, ComCtrls, ExtCtrls, ShellAPI, ComObj, ActiveX, Menus,
-  Gauges, Buttons, studio_tools, debug, ExtractZLib, GZipStream, XZStream, BZip2Stream, 
+  Gauges, Buttons, studio_tools, debug, ExtractZLib, GZipStream, XZStream, BZip2Stream,
   TarStream, SevenZipStream, md5, sha256,
   ElevationHelper, IPCPipe, WorkerMode, NetShareAuth, Native, WinIOCTL, BinFile,
-  volume, ImgList, PartitionInfo,
+  Volume, ImgList, PartitionInfo, ServiceIPC,
   // Refactored modules
-  DeviceManager, HashUtils, FileOperations, LogUtils, ProgressManager, PartitionAnalyzer, 
-  UIHelper, DeviceInfoHelper, ValidationHelper, SettingsManager, OperationUIHelper, 
-  ArchiveHandler, ArchivePartitionReader, DeviceBenchmark, BenchmarkForm;
+  DeviceManager, HashUtils, FileOperations, LogUtils, ProgressManager, PartitionAnalyzer,
+  UIHelper, DeviceInfoHelper, ValidationHelper, SettingsManager, OperationUIHelper,
+  ArchiveHandler, ArchivePartitionReader, DeviceBenchmark, BenchmarkForm,
+  DeviceHealthManager, LoaderForm,
+  // HTML log viewer
+  htmlview,
+  // Registry for system theme detection
+  Registry,
+  // VCL Styles for application-wide theming
+  Vcl.Themes, Vcl.Styles, System.ImageList, HTMLUn2;
 
 const
   CLSID_TaskbarList: TGUID = '{56FDF344-FD6D-11d0-958A-006097C9A090}';
@@ -47,6 +50,7 @@ const
   ABOVE_NORMAL_PRIORITY_CLASS = $00008000;
   HANDLE_MARKER_WORKER_LOCKED = $80000000; // High bit set = worker locked volume
   WM_REFRESH_DEVICES = WM_USER + 100; // Custom message for delayed device refresh
+  WM_SCAN_DONE       = WM_USER + 101; // Posted by scan thread after Execute returns (safe to free)
 
 type
   ULONGLONG = Int64;
@@ -63,38 +67,9 @@ type
     function SetProgressState(hwnd: HWND; tbpFlags: Integer): HRESULT; stdcall;
   end;
 
-  TLogLevel = (llDebug, llInfo, llWarning, llError);
-  
-  TDeviceHealthStatus = (dhsUnknown, dhsHealthy, dhsWarning, dhsCritical);
-  
-  TDeviceHealthInfo = record
-    Status: TDeviceHealthStatus;
-    WarningCount: Integer;
-    CriticalCount: Integer;
-    LastCheckTime: TDateTime;
-    SerialNumber: string;
-    Model: string;
-    ErrorMessage: string;
-  end;
-  
-  TSMARTHistory = record
-    CheckTime: TDateTime;
-    Temperature: Integer;
-    ReallocatedSectors: Integer;
-    PendingSectors: Integer;
-    PowerOnHours: Int64;
-  end;
-
-  // Callback for RTF stream
-  TEditStreamCallback = function(dwCookie: Longint; pbBuff: PByte; cb: Longint; var pcb: Longint): DWORD; stdcall;
-
-  TEditStream = record
-    dwCookie: Longint;
-    dwError: Longint;
-    pfnCallback: TEditStreamCallback;
-  end;
-
 type
+  TArchiveWriteFormat = (awfZip, awfGZip, awfXZ, awfBZip2, awfTarGz, awfTarXz, awf7Zip);
+
   TMainForm = class(TForm)
     PanelTop: TPanel;
     EditIn: TComboBox;
@@ -111,7 +86,7 @@ type
     ButtonStart: TBitBtn;
     ButtonBenchmark: TBitBtn;
     ProgressBar: TGauge;
-    MemoLog: TRichEdit;
+    HtmlLog: THtmlViewer;
     ButtonBrowse: TBitBtn;
     ComboDevice: TComboBox;
     RadioGroupMode: TRadioGroup;
@@ -143,6 +118,8 @@ type
     procedure ButtonBenchmarkClick(Sender: TObject);
     procedure WMDeviceChange(var Msg: TMessage); message WM_DEVICECHANGE;
     procedure WMRefreshDevices(var Msg: TMessage); message WM_REFRESH_DEVICES;
+    procedure WMScanDone(var Msg: TMessage); message WM_SCAN_DONE;
+    procedure FinishDeviceScan;
     procedure MenuItemSelectAllClick(Sender: TObject);
     procedure MenuItemCopyClick(Sender: TObject);
     procedure MenuItemSaveAsClick(Sender: TObject);
@@ -167,10 +144,15 @@ type
     FTotalBytes: Int64;
     FOperationSuccess: Boolean;
     FDebugMode: Boolean; // Enable detailed debug logging with --debug argument
+    {$IFNDEF IMAGEWRITER_PRO}
     FWorkerProcess: THandle; // Handle for elevated worker process
-    FUseElevation: Boolean;   // Whether to use elevated worker process
     FWorkerPipe: TIPCPipeClient; // IPC pipe for persistent worker
     FWorkerPipeName: string; // Pipe name for persistent worker
+    {$ENDIF}
+    FUseElevation: Boolean;   // Whether to use elevated worker process
+    {$IFDEF IMAGEWRITER_PRO}
+    FServiceClient: TServiceClient; // Service IPC client (Pro version)
+    {$ENDIF}
     FOriginalPriority: DWORD; // Original process priority
     FQuietModeActive: Boolean; // Whether quiet mode is active
     FLastPartitionTableType: TPartitionTableType; // Last detected partition table type
@@ -179,26 +161,34 @@ type
     FOperationInProgress: Boolean; // Flag for synchronous operations (archive extraction)
     FCancelRequested: Boolean; // Flag for cancelling synchronous operations
     FSettingsManager: TSettingsManager; // Settings and file history manager
-    FDeviceHealthInfo: array[0..9] of TDeviceHealthInfo; // Health info for up to 10 devices
-    FSMARTHistory: array[0..9, 0..99] of TSMARTHistory; // 100 history entries per device
-    FCurrentDeviceHealth: TDeviceHealthStatus; // Current selected device health
+    FHealthManager: TDeviceHealthManager; // Device health analysis manager
     FSpeedWarningThreshold: Double; // MB/s threshold for speed warning (default 5.0)
-    procedure HandleLog(S: string; Level: TLogLevel = llInfo);
+    FRefreshTimer: TTimer; // One-shot timer for deferred device list refresh (replaces Sleep(1000))
+    FInitializing: Boolean; // True during FormCreate to suppress event-driven PopulateDevices calls
+    // --- Background device scan ---
+    FShowFixed: Boolean;        // Checkbox state captured before scan thread starts
+    FScanning: Boolean;         // Re-entry guard: one scan at a time
+    FLoaderForm: TLoaderForm;   // Loader overlay shown during background scan
+    FScanThread: TThread;       // Background device scan thread
+    FScanList: TStringList;     // Scan data: drive letter list
+    FScanMapLetters: TStringList; // Scan data: disk# -> letters
+    FScanMapSize: TStringList;  // Scan data: disk# -> size
+    // --- HTML log ---
+    FLogHTML: TStringList;      // One HTML fragment per log line (max 1000)
+    FDarkMode: Boolean;         // True when system dark theme is active
+    procedure RefreshTimerFired(Sender: TObject);
     procedure HandleLogSimple(S: string); // For SetDebug compatibility
     procedure UpdateProgress(Progress: Int64);
     procedure ThreadCompleted(Sender: TObject);
     procedure ButtonBrowseClick(Sender: TObject);
     procedure UpdateButtonCaption;
     procedure PopulateDevices;
-    function BytesToHuman(Bytes: Int64): string;
     function BytesShort(Bytes: Int64): string;
     function BuildWriteConfirmationMessage(const ImageFile, DeviceName: string): string;
-    function ParseSize(const SizeStr: string; DefaultValue: Int64 = 512): Int64;
     function DriveTotalBytes(DriveLetter: Char): Int64;
     function GetDevicePath(ComboIndex: Integer): string;
     function ExtractDiskNumberFromCombo(ComboIndex: Integer): Integer;
     function ExtractDiskNumberFromPath(const DevicePath: string): Integer;
-    function GetDiskSizeViaWMI(DiskNumber: Integer): Int64;
     // PrepareVolumeForWrite helpers
     function ExtractVolumeLetters(diskNum: Integer): string;
     procedure LockAndDismountVolume(const volDevice: string; volLetter: Char; UseWorker: Boolean);
@@ -224,19 +214,13 @@ type
     procedure UpdateAdvancedControls;
     procedure GetDiskInfoWMI(DiskNumber: Integer);
     procedure ShowAllPartitions(const DevicePath: string; DiskSize: Int64);
-    procedure PartitionAnalyzerLog(S: string; Level: PartitionAnalyzer.TLogLevel);
-    procedure AnalyzeDiskHealth(DiskNumber: Integer; const Info: TFullDiskInfo; SMARTAvailable: Boolean; const SMARTData: TSMARTData);
-    function GetDeviceHealthStatus(DiskNumber: Integer): TDeviceHealthStatus;
-    procedure SaveSMARTHistory(DiskNumber: Integer; const SMARTData: TSMARTData);
-    function AnalyzeSMARTTrend(DiskNumber: Integer): string;
-    procedure UpdateComboDeviceWithHealth;
-    function GetHealthStatusIcon(Status: TDeviceHealthStatus): string;
-    function GetHealthStatusColor(Status: TDeviceHealthStatus): TColor;
+    procedure PartitionAnalyzerLog(S: string; Level: TLogLevel);
+    procedure HandleDeviceHealthLog(S: string; Level: DeviceHealthManager.THealthLogLevel);
     procedure ShowHealthReport;
     function ValidateDeviceForWrite(DiskNumber: Integer): Boolean;
     function SendWorkerCommand(const Command: string): string;
-    procedure StartPersistentWorker;
-    procedure StopPersistentWorker;
+    function ConnectToService: Boolean;
+    procedure DisconnectFromService;
     procedure LoadSettings;
     procedure SaveSettings;
     procedure UpdateDeviceInfo;
@@ -250,28 +234,32 @@ type
     // HandleLog helpers
     procedure GetLogLevelFormat(Level: TLogLevel; out levelStr: string; out color: TColor);
     procedure WriteLogToFile(const LogLine: string);
+    procedure RebuildLogView;
+    function HtmlEncode(const S: string): string;
+    function FormatLogMessageHtml(const S: string): string;
     // ButtonStartClick helpers
     function HandleCancelRequest: Boolean;
     function CheckArchiveComment(const inFile: string; isZip, isGZip: Boolean): Boolean;
     function CheckDeviceSizeForWrite(const devicePath: string; fileSize: Int64): Boolean;
     function ValidateReadOperation(const devicePath, outFile: string): Boolean;
     procedure HandleRegularOperation(isWriteMode: Boolean; const inFile, outFile: string; blockSize: Int64);
+    {$IFNDEF IMAGEWRITER_PRO}
     function LaunchElevatedWorker(isWriteMode: Boolean; const devicePath: string): Boolean;
+    {$ENDIF}
+{$IFNDEF IMAGEWRITER_PRO}
     procedure InitializeOperationUI(isWriteMode: Boolean);
+{$ENDIF}
     function ValidateWriteOperation(const inFile, devicePath: string; blockSize: Int64): Boolean;
-    procedure HandleZipWrite(const inFile, devicePath: string; blockSize: Int64);
-    procedure HandleGZipWrite(const inFile, devicePath: string; blockSize: Int64);
-    procedure HandleXZWrite(const inFile, devicePath: string; blockSize: Int64);
-    procedure HandleBZip2Write(const inFile, devicePath: string; blockSize: Int64);
-    procedure HandleTarGzWrite(const inFile, devicePath: string; blockSize: Int64);
-    procedure HandleTarXzWrite(const inFile, devicePath: string; blockSize: Int64);
-    procedure Handle7ZipWrite(const inFile, devicePath: string; blockSize: Int64);
+    procedure HandleArchiveWrite(const inFile, devicePath: string; blockSize: Int64; Format: TArchiveWriteFormat);
     procedure HandleZipRead(const devicePath, outFile: string; blockSize, diskSize: Int64);
     procedure HandleGZipRead(const devicePath, outFile: string; blockSize, diskSize: Int64);
     procedure HandleXZRead(const devicePath, outFile: string; blockSize, diskSize: Int64);
     procedure HandleBZip2Read(const devicePath, outFile: string; blockSize, diskSize: Int64);
     procedure Handle7ZipRead(const devicePath, outFile: string; blockSize, diskSize: Int64);
     procedure FinalizeArchiveOperation(const devicePath: string);
+    {$IFDEF IMAGEWRITER_PRO}
+    procedure HandleServiceProgress(BytesWritten: Int64);
+    {$ENDIF}
     // ThreadCompleted helpers
     procedure VerifyHashAfterWrite;
     procedure VerifyHashAfterRead;
@@ -281,9 +269,15 @@ type
     procedure InitializeLogging;
     procedure InitializeUI;
     procedure InitializeEventHandlers;
+    // Theme support
+    procedure ApplyTheme(Dark: Boolean);
+    function IsSystemDarkMode: Boolean;
+    procedure WMSettingChange(var Msg: TMessage); message WM_SETTINGCHANGE;
   public
+    procedure HandleLog(S: string; Level: TLogLevel = llInfo);
   end;
 
+{$IFNDEF IMAGEWRITER_PRO}
   // Thread for IPC communication with elevated worker process
   TWorkerIPCThread = class(TThread)
   private
@@ -310,6 +304,7 @@ type
     destructor Destroy; override;
     procedure SendCancel;
   end;
+{$ENDIF} // IMAGEWRITER_PRO
 
   TDDThread = class(TThread)
   private
@@ -338,6 +333,76 @@ var
 
 implementation
 
+{===========================================================================
+  Background device scan thread
+  Declared in the implementation section so it can access private fields of
+  TMainForm (same-unit rule in Delphi/FPC).
+===========================================================================}
+type
+  TDeviceScanThread = class(TThread)
+  private
+    FOwner: TMainForm;
+    procedure DoUIComplete; // runs on main thread via Synchronize
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(AOwner: TMainForm);
+  end;
+
+{$IFDEF IMAGEWRITER_PRO}
+  // Runs a plain-image write to a physical device via the Windows Service
+  // on a background thread so the UI remains responsive.
+  TServiceWriteThread = class(TThread)
+  private
+    FOwner: TMainForm;
+    FInFile, FOutFile: string;
+    FBlockSize, FCount: Int64;
+    FProgress: Int64;
+    FSuccess: Boolean;
+    FLogMsg: string;
+    FSavedProgress: TWriteProgressEvent; // restored in finally
+    procedure SyncProgress;
+    procedure SyncLog;
+    procedure DoCompleted;
+    procedure OnServiceProgress(BytesWritten: Int64);
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(Owner: TMainForm; const InFile, OutFile: string;
+      BlockSize, Count: Int64);
+  end;
+{$ENDIF}
+
+constructor TDeviceScanThread.Create(AOwner: TMainForm);
+begin
+  inherited Create(True);   // start suspended
+  FOwner           := AOwner;
+  FreeOnTerminate  := False; // we free it manually in WMScanDone / FormDestroy
+end;
+
+procedure TDeviceScanThread.Execute;
+begin
+  // All WinAPI calls here are safe from a background thread.
+  // HandleLog writes to file only (UI skipped - see thread-ID check in HandleLog).
+  if not Terminated then
+    FOwner.ScanDriveLetters(FOwner.FScanList);
+  if not Terminated then
+    FOwner.MapDrivesToPhysicalDisks(FOwner.FScanList,
+                                    FOwner.FScanMapLetters,
+                                    FOwner.FScanMapSize);
+  if not Terminated then
+    Synchronize(DoUIComplete);
+  // After Execute returns the thread object is safe to free.
+  // Post a message so the main-thread handler (WMScanDone) can call FreeAndNil.
+  PostMessage(FOwner.Handle, WM_SCAN_DONE, 0, 0);
+end;
+
+procedure TDeviceScanThread.DoUIComplete;
+begin
+  // Running on the main thread (called by Synchronize).
+  FOwner.FinishDeviceScan;
+end;
+
 function IsVistaOrLater: Boolean;
 var
   VerInfo: TOSVersionInfo;
@@ -354,9 +419,7 @@ end;
 const
   CREATE_NO_WINDOW = $08000000;
   DETACHED_PROCESS = $00000008;
-  FSCTL_LOCK_VOLUME = $90018;
-  FSCTL_UNLOCK_VOLUME = $9001C;
-  FSCTL_DISMOUNT_VOLUME = $90020;
+  // FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, FSCTL_DISMOUNT_VOLUME are in WinIOCTL.pas
   STILL_ACTIVE = 259;
 
 function IsGZipFile(const FileName: string): Boolean; forward;
@@ -376,6 +439,106 @@ function StreamingCopyToDevice(InStream: TStream; OutFileName: string; BlockSize
 
 function StreamingCopyFromDevice(InFileName: string; OutStream: TStream; BlockSize, TotalSize: Int64): Boolean; forward;
 
+// Global reference to service client for write operations
+// Set by TMainForm when service is connected; used by StreamingCopyToDevice
+var
+  GServiceWriteClient: TServiceClient = nil;
+
+{$IFDEF IMAGEWRITER_PRO}
+constructor TServiceWriteThread.Create(Owner: TMainForm;
+  const InFile, OutFile: string; BlockSize, Count: Int64);
+begin
+  inherited Create(True);   // start suspended; caller calls .Start
+  FreeOnTerminate := True;
+  FOwner     := Owner;
+  FInFile    := InFile;
+  FOutFile   := OutFile;
+  FBlockSize := BlockSize;
+  FCount     := Count;
+  FSuccess   := False;
+  FProgress  := 0;
+end;
+
+procedure TServiceWriteThread.SyncProgress;
+begin
+  if Assigned(FOwner) then
+    FOwner.UpdateProgress(FProgress);
+end;
+
+procedure TServiceWriteThread.SyncLog;
+begin
+  if Assigned(FOwner) then
+    FOwner.HandleLog(FLogMsg, llError);
+end;
+
+procedure TServiceWriteThread.DoCompleted;
+begin
+  if Assigned(FOwner) then
+  begin
+    FOwner.FOperationSuccess := FSuccess;
+    FOwner.FOperationInProgress := False;
+    FOwner.ThreadCompleted(Self);
+  end;
+end;
+
+// Called by TServiceClient from the background thread after every written block.
+// Must NOT call Application.ProcessMessages here — use Synchronize for UI access.
+procedure TServiceWriteThread.OnServiceProgress(BytesWritten: Int64);
+begin
+  FProgress := BytesWritten;
+  try
+    Synchronize(SyncProgress);
+  except
+  end;
+  // Propagate cancel request to the service immediately.
+  if Terminated and Assigned(GServiceWriteClient) then
+    GServiceWriteClient.RequestCancel;
+end;
+
+procedure TServiceWriteThread.Execute;
+var
+  fileStream: TFileStream;
+  totalSize: Int64;
+begin
+  FSuccess := False;
+
+  // Override the service progress callback for the duration of this write.
+  // Save the previous callback (used by archive writes) and restore it afterwards.
+  if Assigned(GServiceWriteClient) then
+  begin
+    FSavedProgress := GServiceWriteClient.OnProgress;
+    GServiceWriteClient.OnProgress := OnServiceProgress;
+  end;
+
+  try
+    try
+      fileStream := TFileStream.Create(FInFile, fmOpenRead or fmShareDenyWrite);
+      try
+        totalSize := fileStream.Size;
+        if (FCount > 0) and (FCount * FBlockSize < totalSize) then
+          totalSize := FCount * FBlockSize;
+        if StreamingCopyToDevice(fileStream, FOutFile, FBlockSize, totalSize) and not Terminated then
+          FSuccess := True;
+      finally
+        fileStream.Free;
+      end;
+    except
+      on E: Exception do
+      begin
+        FLogMsg := 'Error during service write: ' + E.ClassName + ': ' + E.Message;
+        try Synchronize(SyncLog); except end;
+      end;
+    end;
+  finally
+    // Restore the previous progress callback.
+    if Assigned(GServiceWriteClient) then
+      GServiceWriteClient.OnProgress := FSavedProgress;
+  end;
+
+  Synchronize(DoCompleted);
+end;
+{$ENDIF}
+
 constructor TDDThread.Create(Owner: TMainForm; const InFile, OutFile: string; BlockSize, Count, Skip, Seek: Int64; NoTruncateOut, StopType: Boolean);
 begin
   inherited Create(True);
@@ -392,7 +555,10 @@ begin
   FFinished := False;
   FSuccess := True;
   FBlocksProcessed := 0;
-  Resume;
+  // NOTE: Do NOT call Start here. TThread.AfterConstruction is called
+  // automatically after the constructor returns and would call InternalStart
+  // again on an already-running thread, raising EThread. Instead, the caller
+  // must call .Start (or we rely on AfterConstruction when Create(False) is used).
 end;
 
 procedure TDDThread.SyncProgress;
@@ -466,7 +632,11 @@ begin
   FLogFileName := LogDir + 'ImageWriter_' + FormatDateTime('yyyymmdd', Now) + '.log';
   CleanupOldLogs(LogDir);
   
-  MemoLog.Clear;
+  if not Assigned(FLogHTML) then
+    FLogHTML := TStringList.Create;
+  FLogHTML.Clear;
+  RebuildLogView;
+
   SetDebug(HandleLogSimple);
   HandleLog('Log file: ' + FLogFileName + #13#10, llDebug);
 end;
@@ -540,9 +710,13 @@ end;
 
 procedure TMainForm.FormCreate(Sender: TObject);
 begin
+  FInitializing := True;
   // Disable maximize button
   BorderIcons := BorderIcons - [biMaximize];
-  
+
+  // Create HTML log buffer before InitializeLogging (which calls HandleLog)
+  FLogHTML := TStringList.Create;
+
   // Set above normal priority for better disk I/O performance
   SetPriorityClass(GetCurrentProcess, ABOVE_NORMAL_PRIORITY_CLASS);
   
@@ -575,12 +749,23 @@ begin
   HandleLog('IsVistaOrLater: ' + BoolToStr(IsVistaOrLater, True), llInfo);
   HandleLog('=================================' + #13#10, llInfo);
   
+  // Create one-shot refresh timer (fires after USB device settles, replaces Sleep(1000))
+  FRefreshTimer := TTimer.Create(Self);
+  FRefreshTimer.Interval := 1000;
+  FRefreshTimer.Enabled := False;
+  FRefreshTimer.OnTimer := RefreshTimerFired;
+
   // Initialize state variables
   FLastLogProgress := 0;
+  {$IFNDEF IMAGEWRITER_PRO}
   FWorkerProcess := 0;
-  FUseElevation := False;
   FWorkerPipe := nil;
   FWorkerPipeName := '';
+  {$ENDIF}
+  FUseElevation := False;
+  {$IFDEF IMAGEWRITER_PRO}
+  FServiceClient := nil;
+  {$ENDIF}
   FOriginalPriority := NORMAL_PRIORITY_CLASS;
   FQuietModeActive := False;
   FLastPartitionTableType := pttUnknown;
@@ -589,9 +774,7 @@ begin
   
   // Инициализация health tracking
   FSpeedWarningThreshold := 5.0; // MB/s для USB 3.0
-  FCurrentDeviceHealth := dhsUnknown;
-  FillChar(FDeviceHealthInfo, SizeOf(FDeviceHealthInfo), 0);
-  FillChar(FSMARTHistory, SizeOf(FSMARTHistory), 0);
+  FHealthManager := TDeviceHealthManager.Create(HandleDeviceHealthLog);
   
   // Check for --debug command line argument
   FDebugMode := False;
@@ -599,16 +782,6 @@ begin
   begin
     FDebugMode := True;
     HandleLog('Debug mode enabled via --debug argument', llInfo);
-  end;
-  
-  // Populate device list
-  HandleLog('Scanning for available devices...', llInfo);
-  
-  try
-    PopulateDevices;
-  except
-    on E: Exception do
-      HandleLog('Error populating devices: ' + E.Message, llError);
   end;
   
   // Setup event handlers
@@ -623,13 +796,20 @@ begin
   UpdateAdvancedControls;
   
   {$IFDEF IMAGEWRITER_PRO}
-  // Start persistent worker in Pro edition
-  StartPersistentWorker;
+  // Connect to Windows Service (no UAC required)
+  ConnectToService;
   {$ENDIF}
 
   // Set ready state
   StatusBar.Panels[3].Text := 'Idle';
   HandleLog('Ready!' + #13#10, llInfo);
+
+  // Apply system dark/light theme
+  ApplyTheme(IsSystemDarkMode);
+
+  // Defer initial device scan to after window appears (avoids blocking FormCreate)
+  FInitializing := False;
+  FRefreshTimer.Enabled := True;
 end;
 
 procedure TMainForm.FormDestroy(Sender: TObject);
@@ -638,11 +818,12 @@ begin
   DragAcceptFiles(Handle, False);
   
   {$IFDEF IMAGEWRITER_PRO}
-  // Stop persistent worker
-  StopPersistentWorker;
+  // Disconnect from service (service keeps running for other instances)
+  DisconnectFromService;
   {$ENDIF}
   
   // Terminate worker process if running
+  {$IFNDEF IMAGEWRITER_PRO}
   if Assigned(FThread) and (FThread is TWorkerIPCThread) then
   begin
     TWorkerIPCThread(FThread).SendCancel;
@@ -650,14 +831,128 @@ begin
     FThread.WaitFor;
     FThread := nil;
   end;
+  {$ENDIF}
 
   SaveFileHistory;
   SaveSettings;
-  
-  // Destroy settings manager
+
+  // If a scan thread is still running (e.g. user closes window early),
+  // signal it to stop and wait for Execute to return before we destroy
+  // the form's memory (scan data, handles, etc.).
+  if Assigned(FScanThread) then
+  begin
+    FScanThread.Terminate;
+    FScanThread.WaitFor;   // < 2 s with the REMOVABLE-skip fix
+    FreeAndNil(FScanThread);
+  end;
+  FreeAndNil(FScanList);
+  FreeAndNil(FScanMapLetters);
+  FreeAndNil(FScanMapSize);
+  if Assigned(FLoaderForm) then
+  begin
+    FLoaderForm.HideLoader;
+    FreeAndNil(FLoaderForm);
+  end;
+
+  // Destroy managers
   FSettingsManager.Free;
+  FHealthManager.Free;
   
   SetDebug(nil);
+  FreeAndNil(FLogHTML);
+end;
+
+{ ============================================================
+  System theme detection and application
+  ============================================================ }
+
+function TMainForm.IsSystemDarkMode: Boolean;
+var
+  Reg: TRegistry;
+begin
+  Result := False;
+  Reg := TRegistry.Create(KEY_READ);
+  try
+    Reg.RootKey := HKEY_CURRENT_USER;
+    if Reg.OpenKeyReadOnly('\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') then
+    begin
+      if Reg.ValueExists('AppsUseLightTheme') then
+        Result := Reg.ReadInteger('AppsUseLightTheme') = 0;
+      Reg.CloseKey;
+    end;
+  finally
+    Reg.Free;
+  end;
+end;
+
+procedure TMainForm.ApplyTheme(Dark: Boolean);
+var
+  Reg: TRegistry;
+  StylesDir, StyleFile: string;
+  Handle: TStyleManager.TStyleServicesHandle;
+begin
+  FDarkMode := Dark;
+
+  // Resolve Delphi VCL styles directory from registry
+  StylesDir := '';
+  Reg := TRegistry.Create(KEY_READ);
+  try
+    Reg.RootKey := HKEY_LOCAL_MACHINE;
+    if Reg.OpenKeyReadOnly('SOFTWARE\WOW6432Node\Embarcadero\BDS\23.0') then
+    begin
+      if Reg.ValueExists('RootDir') then
+        StylesDir := IncludeTrailingPathDelimiter(Reg.ReadString('RootDir'))
+                     + 'Redist\styles\Vcl\';
+      Reg.CloseKey;
+    end;
+  finally
+    Reg.Free;
+  end;
+
+  if Dark then
+    StyleFile := StylesDir + 'Windows10Dark.vsf'
+  else
+    StyleFile := StylesDir + 'Windows10.vsf';
+
+  // Load style and apply directly via handle — avoids any name-lookup errors.
+  // Fall back to built-in 'Windows' style if file is missing or load fails.
+  if FileExists(StyleFile) then
+  begin
+    try
+      Handle := TStyleManager.LoadFromFile(StyleFile);
+      if Handle <> nil then
+        TStyleManager.SetStyle(Handle)
+      else
+        TStyleManager.TrySetStyle('Windows');
+    except
+      TStyleManager.TrySetStyle('Windows');
+    end;
+  end
+  else
+    TStyleManager.TrySetStyle('Windows');
+
+  // ProgressBar: TGauge — invert fore/back colors in dark mode
+  if Dark then
+  begin
+    ProgressBar.ForeColor := clWhite;
+    ProgressBar.BackColor := RGB(30, 30, 30);
+  end
+  else
+  begin
+    ProgressBar.ForeColor := clBlack;
+    ProgressBar.BackColor := clWhite;
+  end;
+
+  // HtmlLog renders HTML content — update its CSS independently of VCL styles
+  RebuildLogView;
+end;
+
+procedure TMainForm.WMSettingChange(var Msg: TMessage);
+begin
+  inherited;
+  // lParam points to the changed setting name; "ImmersiveColorSet" means theme switch
+  if (Msg.lParam <> 0) and (string(PChar(Msg.lParam)) = 'ImmersiveColorSet') then
+    ApplyTheme(IsSystemDarkMode);
 end;
 
 procedure TMainForm.CleanupOldLogs(const LogDir: string);
@@ -723,6 +1018,7 @@ var
   BenchMgr: TDeviceBenchmark;
   SMARTData: TSMARTData;
   SMARTAvailable: Boolean;
+  ActualDiskSize: Int64;
 {$IFDEF IMAGEWRITER_PRO}
   Response: string;
   Lines: TStringList;
@@ -730,29 +1026,27 @@ var
 {$ENDIF}
 begin
   {$IFDEF IMAGEWRITER_PRO}
-  // In Pro edition, use persistent worker
-  if Assigned(FWorkerPipe) and FWorkerPipe.Connected then
+  // In Pro edition, use service
+  Response := SendWorkerCommand('GETDISKINFO|' + IntToStr(DiskNumber));
+  if (Response <> '') and (Pos('ERROR:', Response) <> 1) then
   begin
-    Response := SendWorkerCommand('GETDISKINFO|' + IntToStr(DiskNumber));
-    if (Response <> '') and (Pos('ERROR:', Response) <> 1) then
-    begin
-      Lines := TStringList.Create;
-      try
-        Lines.Text := Response;
-        for i := 0 to Lines.Count - 1 do
-          HandleLog(Lines[i], llInfo);
-      finally
-        Lines.Free;
-      end;
+    Lines := TStringList.Create;
+    try
+      Lines.Text := Response;
+      for i := 0 to Lines.Count - 1 do
+        HandleLog(Lines[i], llInfo);
+    finally
+      Lines.Free;
     end;
-    Exit;
   end;
+  // Fall through to run SMART / health analysis below.
   {$ENDIF}
 
   DevMgr := TDeviceManager.Create;
   try
     if DevMgr.GetFullDiskInfoWMI(DiskNumber, Info) then
     begin
+      {$IFNDEF IMAGEWRITER_PRO}
       HandleLog('=== Device Information ===', llInfo);
       
       // Hardware
@@ -766,7 +1060,7 @@ begin
       if Info.FirmwareRevision <> '' then
         HandleLog('  Firmware: ' + Info.FirmwareRevision, llInfo);
       if Info.Size > 0 then
-        HandleLog('  Capacity: ' + BytesToHuman(Info.Size), llInfo);
+        HandleLog('  Capacity: ' + TFileOperations.BytesToHuman(Info.Size), llInfo);
       
       // Connection
       HandleLog('Connection:', llInfo);
@@ -790,27 +1084,32 @@ begin
       end;
 
       HandleLog('=================================' + #13#10, llInfo);
-      
+      {$ENDIF} // IMAGEWRITER_PRO
+
       // Получить SMART данные и выполнить диагностику
       BenchMgr := TDeviceBenchmark.Create('\\.\PhysicalDrive' + IntToStr(DiskNumber));
       try
         SMARTAvailable := BenchMgr.GetSMARTData(SMARTData);
-        AnalyzeDiskHealth(DiskNumber, Info, SMARTAvailable, SMARTData);
+        ActualDiskSize := GetPhysicalDiskSize('\\.\PhysicalDrive' + IntToStr(DiskNumber));
+        FHealthManager.AnalyzeDiskHealth(DiskNumber, Info, SMARTAvailable, SMARTData, ActualDiskSize);
       finally
         BenchMgr.Free;
       end;
     end
     else
     begin
+      {$IFNDEF IMAGEWRITER_PRO}
       // WMI failed - perform basic health check without device info
       HandleLog('WMI: Unable to get disk information', llWarning);
       HandleLog('Performing basic health check without WMI data...' + #13#10, llInfo);
+      {$ENDIF}
       
       // Попробовать получить SMART данные и выполнить базовую диагностику
       BenchMgr := TDeviceBenchmark.Create('\\.\PhysicalDrive' + IntToStr(DiskNumber));
       try
         SMARTAvailable := BenchMgr.GetSMARTData(SMARTData);
-        AnalyzeDiskHealth(DiskNumber, Info, SMARTAvailable, SMARTData);
+        ActualDiskSize := GetPhysicalDiskSize('\\.\PhysicalDrive' + IntToStr(DiskNumber));
+        FHealthManager.AnalyzeDiskHealth(DiskNumber, Info, SMARTAvailable, SMARTData, ActualDiskSize);
       finally
         BenchMgr.Free;
       end;
@@ -820,397 +1119,25 @@ begin
   end;
 end;
 
-procedure TMainForm.PartitionAnalyzerLog(S: string; Level: PartitionAnalyzer.TLogLevel);
-var
-  MainFormLevel: MainForm.TLogLevel;
+procedure TMainForm.PartitionAnalyzerLog(S: string; Level: TLogLevel);
 begin
-  // Map PartitionAnalyzer.TLogLevel to MainForm.TLogLevel
+  HandleLog(S, Level);
+end;
+
+procedure TMainForm.HandleDeviceHealthLog(S: string; Level: DeviceHealthManager.THealthLogLevel);
+begin
   case Level of
-    PartitionAnalyzer.llDebug: MainFormLevel := MainForm.llDebug;
-    PartitionAnalyzer.llInfo: MainFormLevel := MainForm.llInfo;
-    PartitionAnalyzer.llWarning: MainFormLevel := MainForm.llWarning;
-    PartitionAnalyzer.llError: MainFormLevel := MainForm.llError;
+    DeviceHealthManager.hllWarning: HandleLog(S, llWarning);
+    DeviceHealthManager.hllError:   HandleLog(S, llError);
+    DeviceHealthManager.hllDebug:   HandleLog(S, llDebug);
   else
-    MainFormLevel := MainForm.llInfo;
-  end;
-  HandleLog(S, MainFormLevel);
-end;
-
-procedure TMainForm.AnalyzeDiskHealth(DiskNumber: Integer; const Info: TFullDiskInfo; SMARTAvailable: Boolean; const SMARTData: TSMARTData);
-var
-  healthIssues: Integer;
-  warningCount: Integer;
-  criticalCount: Integer;
-  i: Integer;
-  attrValue: Integer;
-  DevicePath: string;
-  PartitionIssues: Boolean;
-  Analyzer: TPartitionAnalyzer;
-  PartErrorMsg: string;
-  ActualDiskSize: Int64;
-begin
-  healthIssues := 0;
-  warningCount := 0;
-  criticalCount := 0;
-  PartitionIssues := False;
-  
-  HandleLog('=== Device Health Analysis ===', llInfo);
-  
-  // Check WMI parameters
-  HandleLog('Hardware Diagnostics:', llInfo);
-  
-  // Check 1: Device capacity
-  if Info.Size = 0 then
-  begin
-    HandleLog('  Capacity: 0 bytes [!] Device not recognized or access denied', llError);
-    Inc(criticalCount);
-  end
-  else if Info.Size < 1048576 then // < 1 MB
-  begin
-    HandleLog('  Capacity: ' + BytesToHuman(Info.Size) + ' [!] Suspiciously small capacity', llWarning);
-    Inc(warningCount);
-  end
-  else
-    HandleLog('  Capacity: ' + BytesToHuman(Info.Size) + ' [OK]', llInfo);
-  
-  // Check 2: Serial number (counterfeit detection)
-  if Trim(Info.SerialNumber) = '' then
-  begin
-    HandleLog('  Serial Number: (empty) [!] Possible counterfeit device', llWarning);
-    Inc(warningCount);
-  end
-  else
-    HandleLog('  Serial Number: ' + Info.SerialNumber + ' [OK]', llInfo);
-  
-  // Check 3: Sector size
-  if Info.BytesPerSector > 0 then
-  begin
-    if (Info.BytesPerSector <> 512) and (Info.BytesPerSector <> 4096) then
-    begin
-      HandleLog('  Bytes per Sector: ' + IntToStr(Info.BytesPerSector) + ' [!] Non-standard sector size', llWarning);
-      Inc(warningCount);
-    end
-    else
-      HandleLog('  Bytes per Sector: ' + IntToStr(Info.BytesPerSector) + ' [OK]', llInfo);
-  end;
-  
-  // SMART diagnostics
-  if SMARTAvailable then
-  begin
-    HandleLog('SMART Diagnostics:', llInfo);
-    
-    // Overall health
-    if SMARTData.OverallHealth = 'Healthy' then
-      HandleLog('  Overall Health: ' + SMARTData.OverallHealth + ' [OK]', llInfo)
-    else if SMARTData.OverallHealth = 'WARNING' then
-    begin
-      HandleLog('  Overall Health: ' + SMARTData.OverallHealth + ' [!] Device degradation detected', llWarning);
-      Inc(warningCount);
-    end
-    else if SMARTData.OverallHealth = 'CRITICAL' then
-    begin
-      HandleLog('  Overall Health: ' + SMARTData.OverallHealth + ' [!] Critical condition - data loss risk!', llError);
-      Inc(criticalCount);
-    end
-    else
-      HandleLog('  Overall Health: ' + SMARTData.OverallHealth, llInfo);
-    
-    // Temperature check
-    if SMARTData.Temperature > 0 then
-    begin
-      if SMARTData.Temperature > 70 then
-      begin
-        HandleLog('  Temperature: ' + IntToStr(SMARTData.Temperature) + '°C [!] Overheating - critical!', llError);
-        Inc(criticalCount);
-      end
-      else if SMARTData.Temperature > 60 then
-      begin
-        HandleLog('  Temperature: ' + IntToStr(SMARTData.Temperature) + '°C [!] High temperature', llWarning);
-        Inc(warningCount);
-      end
-      else
-        HandleLog('  Temperature: ' + IntToStr(SMARTData.Temperature) + '°C [OK]', llInfo);
-    end;
-    
-    // Critical SMART attributes check
-    HandleLog('Critical SMART Attributes:', llInfo);
-    
-    for i := 0 to 29 do
-    begin
-      if SMARTData.Attributes[i].ID > 0 then
-      begin
-        attrValue := SMARTData.Attributes[i].RawValue;
-        
-        case SMARTData.Attributes[i].ID of
-          5: // Reallocated Sectors Count
-            begin
-              if attrValue > 0 then
-              begin
-                HandleLog('  ID 5 (Reallocated Sectors): ' + IntToStr(attrValue) + ' [!] Bad blocks detected', llWarning);
-                Inc(warningCount);
-              end
-              else
-                HandleLog('  ID 5 (Reallocated Sectors): ' + IntToStr(attrValue) + ' [OK]', llInfo);
-            end;
-          
-          197: // Current Pending Sector Count
-            begin
-              if attrValue > 0 then
-              begin
-                HandleLog('  ID 197 (Pending Sectors): ' + IntToStr(attrValue) + ' [!] CRITICAL - unstable sectors!', llError);
-                Inc(criticalCount);
-              end
-              else
-                HandleLog('  ID 197 (Pending Sectors): ' + IntToStr(attrValue) + ' [OK]', llInfo);
-            end;
-          
-          198: // Offline Uncorrectable
-            begin
-              if attrValue > 0 then
-              begin
-                HandleLog('  ID 198 (Uncorrectable Sectors): ' + IntToStr(attrValue) + ' [!] CRITICAL - permanent damage!', llError);
-                Inc(criticalCount);
-              end
-              else
-                HandleLog('  ID 198 (Uncorrectable Sectors): ' + IntToStr(attrValue) + ' [OK]', llInfo);
-            end;
-          
-          187: // Reported Uncorrectable Errors
-            begin
-              if attrValue > 0 then
-              begin
-                HandleLog('  ID 187 (Reported Errors): ' + IntToStr(attrValue) + ' [!] ECC errors detected', llWarning);
-                Inc(warningCount);
-              end
-              else
-                HandleLog('  ID 187 (Reported Errors): ' + IntToStr(attrValue) + ' [OK]', llInfo);
-            end;
-        end;
-      end;
-    end;
-    
-    // Power-on hours (wear indicator)
-    if SMARTData.PowerOnHours > 0 then
-    begin
-      if SMARTData.PowerOnHours > 20000 then
-      begin
-        HandleLog('  Power-On Hours: ' + IntToStr(SMARTData.PowerOnHours) + ' [!] Old device - consider replacement', llWarning);
-        Inc(warningCount);
-      end
-      else
-        HandleLog('  Power-On Hours: ' + IntToStr(SMARTData.PowerOnHours) + ' [OK]', llInfo);
-    end;
-  end
-  else
-    HandleLog('SMART Diagnostics: Not available (may not be supported)', llInfo);
-  
-  // Partition table validation
-  HandleLog('Partition Table Diagnostics:', llInfo);
-  if (DiskNumber >= 0) and (DiskNumber <= 9) then
-  begin
-    DevicePath := '\\.\PhysicalDrive' + IntToStr(DiskNumber);
-    Analyzer := TPartitionAnalyzer.Create(nil);
-    try
-      // Use actual disk size from IOCTL instead of WMI (WMI can be inaccurate)
-      ActualDiskSize := GetPhysicalDiskSize(DevicePath);
-      if ActualDiskSize = 0 then
-        ActualDiskSize := Info.Size; // Fallback to WMI if IOCTL fails
-      
-      if not Analyzer.ValidatePartitionTable(DevicePath, ActualDiskSize, PartErrorMsg) then
-      begin
-        HandleLog('  Partition Table: [!] ' + PartErrorMsg, llError);
-        Inc(criticalCount);
-        PartitionIssues := True;
-      end
-      else
-        HandleLog('  Partition Table: [OK] Valid', llInfo);
-    finally
-      Analyzer.Free;
-    end;
-  end
-  else
-    HandleLog('  Partition Table: Unable to validate (device path unknown)', llWarning);
-  
-  // Summary
-  HandleLog('', llInfo);
-  HandleLog('Health Summary:', llInfo);
-  
-  if (criticalCount = 0) and (warningCount = 0) then
-    HandleLog('  Status: [OK] Device appears healthy', llInfo)
-  else if criticalCount > 0 then
-    HandleLog('  Status: [X] CRITICAL - ' + IntToStr(criticalCount) + ' critical issue(s), ' + IntToStr(warningCount) + ' warning(s)', llError)
-  else
-    HandleLog('  Status: [!] WARNING - ' + IntToStr(warningCount) + ' issue(s) detected', llWarning);
-  
-  if criticalCount > 0 then
-    HandleLog('  Recommendation: Do NOT use this device for important data!', llError)
-  else if warningCount > 0 then
-    HandleLog('  Recommendation: Use with caution, monitor device health', llWarning)
-  else if PartitionIssues then
-    HandleLog('  Recommendation: Partition table is corrupted - reformat the device', llError);
-  
-  HandleLog('=================================' + #13#10, llInfo);
-  
-  // Сохранить health status для устройства
-  if (DiskNumber >= 0) and (DiskNumber <= 9) then
-  begin
-    FDeviceHealthInfo[DiskNumber].Status := dhsUnknown;
-    if criticalCount > 0 then
-      FDeviceHealthInfo[DiskNumber].Status := dhsCritical
-    else if warningCount > 0 then
-      FDeviceHealthInfo[DiskNumber].Status := dhsWarning
-    else if (criticalCount = 0) and (warningCount = 0) and not PartitionIssues then
-      FDeviceHealthInfo[DiskNumber].Status := dhsHealthy;
-      
-    FDeviceHealthInfo[DiskNumber].WarningCount := warningCount;
-    FDeviceHealthInfo[DiskNumber].CriticalCount := criticalCount;
-    FDeviceHealthInfo[DiskNumber].LastCheckTime := Now;
-    FDeviceHealthInfo[DiskNumber].SerialNumber := Info.SerialNumber;
-    FDeviceHealthInfo[DiskNumber].Model := Info.Model;
-    if PartitionIssues then
-      FDeviceHealthInfo[DiskNumber].ErrorMessage := PartErrorMsg
-    else
-      FDeviceHealthInfo[DiskNumber].ErrorMessage := '';
-      
-    FCurrentDeviceHealth := FDeviceHealthInfo[DiskNumber].Status;
-    
-    // Сохранить SMART историю
-    if SMARTAvailable then
-      SaveSMARTHistory(DiskNumber, SMARTData);
-  end;
-end;
-
-function TMainForm.GetDeviceHealthStatus(DiskNumber: Integer): TDeviceHealthStatus;
-begin
-  Result := dhsUnknown;
-  if (DiskNumber >= 0) and (DiskNumber <= 9) then
-    Result := FDeviceHealthInfo[DiskNumber].Status;
-end;
-
-procedure TMainForm.SaveSMARTHistory(DiskNumber: Integer; const SMARTData: TSMARTData);
-var
-  i, j: Integer;
-  found: Boolean;
-begin
-  if (DiskNumber < 0) or (DiskNumber > 9) then
-    Exit;
-    
-  // Сдвинуть историю
-  for i := 99 downto 1 do
-    FSMARTHistory[DiskNumber, i] := FSMARTHistory[DiskNumber, i - 1];
-    
-  // Добавить новую запись
-  FSMARTHistory[DiskNumber, 0].CheckTime := Now;
-  FSMARTHistory[DiskNumber, 0].Temperature := SMARTData.Temperature;
-  FSMARTHistory[DiskNumber, 0].PowerOnHours := SMARTData.PowerOnHours;
-  
-  // Извлечь критические атрибуты
-  FSMARTHistory[DiskNumber, 0].ReallocatedSectors := 0;
-  FSMARTHistory[DiskNumber, 0].PendingSectors := 0;
-  for i := 0 to 29 do
-  begin
-    if SMARTData.Attributes[i].ID = 5 then
-      FSMARTHistory[DiskNumber, 0].ReallocatedSectors := SMARTData.Attributes[i].RawValue
-    else if SMARTData.Attributes[i].ID = 197 then
-      FSMARTHistory[DiskNumber, 0].PendingSectors := SMARTData.Attributes[i].RawValue;
-  end;
-end;
-
-function TMainForm.AnalyzeSMARTTrend(DiskNumber: Integer): string;
-var
-  i, validEntries: Integer;
-  tempIncrease, sectorIncrease: Boolean;
-  avgTemp, maxTemp: Integer;
-  oldestTemp, newestTemp: Integer;
-  oldestSectors, newestSectors: Integer;
-begin
-  Result := '';
-  
-  if (DiskNumber < 0) or (DiskNumber > 9) then
-    Exit;
-    
-  // Подсчитать валидные записи
-  validEntries := 0;
-  for i := 0 to 99 do
-  begin
-    if FSMARTHistory[DiskNumber, i].CheckTime > 0 then
-      Inc(validEntries)
-    else
-      Break;
-  end;
-  
-  if validEntries < 2 then
-  begin
-    Result := 'Insufficient history data (need at least 2 measurements)';
-    Exit;
-  end;
-  
-  // Анализ температуры
-  avgTemp := 0;
-  maxTemp := 0;
-  for i := 0 to validEntries - 1 do
-  begin
-    avgTemp := avgTemp + FSMARTHistory[DiskNumber, i].Temperature;
-    if FSMARTHistory[DiskNumber, i].Temperature > maxTemp then
-      maxTemp := FSMARTHistory[DiskNumber, i].Temperature;
-  end;
-  avgTemp := avgTemp div validEntries;
-  
-  oldestTemp := FSMARTHistory[DiskNumber, validEntries - 1].Temperature;
-  newestTemp := FSMARTHistory[DiskNumber, 0].Temperature;
-  tempIncrease := (newestTemp - oldestTemp) > 5;
-  
-  // Анализ секторов
-  oldestSectors := FSMARTHistory[DiskNumber, validEntries - 1].ReallocatedSectors + 
-                   FSMARTHistory[DiskNumber, validEntries - 1].PendingSectors;
-  newestSectors := FSMARTHistory[DiskNumber, 0].ReallocatedSectors + 
-                   FSMARTHistory[DiskNumber, 0].PendingSectors;
-  sectorIncrease := newestSectors > oldestSectors;
-  
-  Result := Format('Trend Analysis (%d measurements):', [validEntries]) + #13#10;
-  Result := Result + Format('  Temperature: Avg %d°C, Max %d°C', [avgTemp, maxTemp]);
-  if tempIncrease then
-    Result := Result + ' [!] Rising trend (+' + IntToStr(newestTemp - oldestTemp) + '°C)';
-  Result := Result + #13#10;
-  
-  Result := Result + Format('  Bad Sectors: %d currently', [newestSectors]);
-  if sectorIncrease then
-    Result := Result + ' [!] Degradation detected (+' + IntToStr(newestSectors - oldestSectors) + ' sectors)';
-end;
-
-procedure TMainForm.UpdateComboDeviceWithHealth;
-begin
-  // Перерисовать ComboBox с иконками статуса
-  ComboDevice.Invalidate;
-end;
-
-function TMainForm.GetHealthStatusIcon(Status: TDeviceHealthStatus): string;
-begin
-  case Status of
-    dhsHealthy: Result := '[OK]';
-    dhsWarning: Result := '[!] ';
-    dhsCritical: Result := '[X] ';
-  else
-    Result := '[?] ';
-  end;
-end;
-
-function TMainForm.GetHealthStatusColor(Status: TDeviceHealthStatus): TColor;
-begin
-  case Status of
-    dhsHealthy: Result := RGB(200, 255, 200);  // Light green
-    dhsWarning: Result := RGB(255, 220, 180);  // Light orange
-    dhsCritical: Result := RGB(255, 200, 200); // Light red
-  else
-    Result := clWhite;
+    HandleLog(S, llInfo);
   end;
 end;
 
 procedure TMainForm.ShowHealthReport;
 var
   DiskNumber: Integer;
-  Report: TStringList;
-  Trend: string;
 begin
   DiskNumber := ExtractDiskNumberFromCombo(ComboDevice.ItemIndex);
   if DiskNumber < 0 then
@@ -1218,65 +1145,30 @@ begin
     ShowMessage('Please select a device first');
     Exit;
   end;
-  
-  Report := TStringList.Create;
-  try
-    Report.Add('=== Device Health Report ===');
-    Report.Add('');
-    Report.Add('Device: ' + FDeviceHealthInfo[DiskNumber].Model);
-    Report.Add('Serial: ' + FDeviceHealthInfo[DiskNumber].SerialNumber);
-    Report.Add('Status: ' + GetHealthStatusIcon(FDeviceHealthInfo[DiskNumber].Status));
-    Report.Add('Last Check: ' + DateTimeToStr(FDeviceHealthInfo[DiskNumber].LastCheckTime));
-    Report.Add('');
-    Report.Add('Issues Found:');
-    Report.Add('  Warnings: ' + IntToStr(FDeviceHealthInfo[DiskNumber].WarningCount));
-    Report.Add('  Critical: ' + IntToStr(FDeviceHealthInfo[DiskNumber].CriticalCount));
-    
-    if FDeviceHealthInfo[DiskNumber].ErrorMessage <> '' then
-    begin
-      Report.Add('');
-      Report.Add('Error: ' + FDeviceHealthInfo[DiskNumber].ErrorMessage);
-    end;
-    
-    // Добавить трендовый анализ
-    Trend := AnalyzeSMARTTrend(DiskNumber);
-    if Trend <> '' then
-    begin
-      Report.Add('');
-      Report.Add(Trend);
-    end;
-    
-    Report.Add('');
-    Report.Add('================================');
-    
-    ShowMessage(Report.Text);
-  finally
-    Report.Free;
-  end;
+  ShowMessage(FHealthManager.BuildHealthReport(DiskNumber));
 end;
 
 function TMainForm.ValidateDeviceForWrite(DiskNumber: Integer): Boolean;
 var
-  Status: TDeviceHealthStatus;
+  WarnCount, CritCount: Integer;
+  Validation: THealthValidationResult;
 begin
   Result := True;
-  Status := GetDeviceHealthStatus(DiskNumber);
-  
-  case Status of
-    dhsCritical:
+  Validation := FHealthManager.GetValidation(DiskNumber, WarnCount, CritCount);
+  case Validation of
+    hvrBlock:
       begin
         ShowMessage('CRITICAL DEVICE ERROR!' + #13#10 + #13#10 +
                    'This device has critical health issues.' + #13#10 +
                    'Writing to this device is BLOCKED to prevent data loss.' + #13#10 + #13#10 +
-                   'Issues: ' + IntToStr(FDeviceHealthInfo[DiskNumber].CriticalCount) + ' critical' + #13#10 +
+                   'Issues: ' + IntToStr(CritCount) + ' critical' + #13#10 +
                    'Recommendation: Replace this device immediately.');
         Result := False;
       end;
-      
-    dhsWarning:
+    hvrWarn:
       begin
         if MessageDlg('Device Health Warning' + #13#10 + #13#10 +
-                     'This device has ' + IntToStr(FDeviceHealthInfo[DiskNumber].WarningCount) + ' health warning(s).' + #13#10 +
+                     'This device has ' + IntToStr(WarnCount) + ' health warning(s).' + #13#10 +
                      'Writing to this device may result in data loss or corruption.' + #13#10 + #13#10 +
                      'Do you want to continue anyway?',
                      mtWarning, [mbYes, mbNo], 0) = mrNo then
@@ -1286,19 +1178,46 @@ begin
 end;
 
 procedure TMainForm.ShowAllPartitions(const DevicePath: string; DiskSize: Int64);
+{$IFDEF IMAGEWRITER_PRO}
+var
+  Response: string;
+  Lines: TStringList;
+  i: Integer;
+{$ELSE}
 var
   Analyzer: TPartitionAnalyzer;
+{$ENDIF}
 begin
+{$IFDEF IMAGEWRITER_PRO}
+  // Non-elevated Pro process cannot open physical drives for reading;
+  // delegate to the service which runs as LocalSystem.
+  Response := SendWorkerCommand('GETPARTITIONS|' + DevicePath + '|' + IntToStr(DiskSize));
+  if (Response <> '') and (Pos('ERROR:', Response) <> 1) then
+  begin
+    Lines := TStringList.Create;
+    try
+      Lines.Text := Response;
+      for i := 0 to Lines.Count - 1 do
+        HandleLog(Lines[i], llInfo);
+    finally
+      Lines.Free;
+    end;
+  end
+  else if Response <> '' then
+    HandleLog(Response, llError);
+{$ELSE}
   Analyzer := TPartitionAnalyzer.Create(PartitionAnalyzerLog);
   try
     Analyzer.ShowAllPartitions(DevicePath, DiskSize);
   finally
     Analyzer.Free;
   end;
+{$ENDIF}
 end;
 
 procedure TMainForm.CheckShowFixedClick(Sender: TObject);
 begin
+  if FInitializing then Exit;
   PopulateDevices;
 end;
 
@@ -1605,9 +1524,20 @@ end;
 
 procedure TMainForm.WMRefreshDevices(var Msg: TMessage);
 begin
-  // Wait for device to initialize (USB devices need time for WMI to recognize them)
-  Sleep(1000);
-  PopulateDevices;
+  // Start a one-shot 1-second timer so we don't block the UI thread with Sleep(1000).
+  // The timer fires RefreshTimerFired which re-scans devices after USB has settled.
+  FRefreshTimer.Enabled := True;
+end;
+
+procedure TMainForm.RefreshTimerFired(Sender: TObject);
+begin
+  FRefreshTimer.Enabled := False; // one-shot
+  try
+    PopulateDevices;
+  except
+    on E: Exception do
+      HandleLog('Error populating devices: ' + E.Message, llError);
+  end;
 end;
 
 procedure TMainForm.GetLogLevelFormat(Level: TLogLevel; out levelStr: string; out color: TColor);
@@ -1640,63 +1570,105 @@ begin
   end;
 end;
 
-const
-  EM_STREAMIN = WM_USER + 73;
-  SF_TEXT = $0001;
-  SF_RTF = $0002;
-  SFF_SELECTION = $8000;
-
-var
-  RTFStreamData: string;
-
-function RTFStreamInCallback(dwCookie: Longint; pbBuff: PByte; cb: Longint; var pcb: Longint): DWORD; stdcall;
-var
-  Remaining: Integer;
+function TMainForm.HtmlEncode(const S: string): string;
 begin
-  Result := 0;
-  Remaining := Length(RTFStreamData) - dwCookie;
-  if Remaining > 0 then
-  begin
-    if Remaining > cb then
-      pcb := cb
-    else
-      pcb := Remaining;
-    Move(RTFStreamData[dwCookie + 1], pbBuff^, pcb);
-  end
-  else
-    pcb := 0;
+  Result := S;
+  Result := StringReplace(Result, '&',  '&amp;',  [rfReplaceAll]);
+  Result := StringReplace(Result, '<',  '&lt;',   [rfReplaceAll]);
+  Result := StringReplace(Result, '>',  '&gt;',   [rfReplaceAll]);
+  Result := StringReplace(Result, '"',  '&quot;', [rfReplaceAll]);
 end;
 
-procedure InsertRTFText(RichEdit: TRichEdit; const RTFText: string);
+function TMainForm.FormatLogMessageHtml(const S: string): string;
 var
-  EditStream: TEditStream;
+  colonPos: Integer;
+  lbl, val: string;
+  isHeader: Boolean;
 begin
-  RTFStreamData := RTFText;
-  
-  EditStream.dwCookie := 0;
-  EditStream.dwError := 0;
-  EditStream.pfnCallback := RTFStreamInCallback;
-  
-  SendMessage(RichEdit.Handle, EM_STREAMIN, SF_RTF or SFF_SELECTION, Longint(@EditStream));
+  // === / --- / *** → styled header
+  isHeader := (Length(S) >= 3) and
+              ((Copy(S, 1, 3) = '===') or (Copy(S, 1, 3) = '---') or (Copy(S, 1, 3) = '***'));
+  if isHeader then
+  begin
+    Result := '<span class="hdr">' + HtmlEncode(S) + '</span>';
+    Exit;
+  end;
+
+  // Simple "Label: value" pattern — first colon within 60 chars, no path chars
+  colonPos := Pos(':', S);
+  if (colonPos > 1) and (colonPos <= 61) then
+  begin
+    lbl := Copy(S, 1, colonPos - 1);
+    if (Pos('/', lbl) = 0) and (Pos('\', lbl) = 0) and
+       (Pos('http', LowerCase(lbl)) = 0) then
+    begin
+      val := Copy(S, colonPos + 1, Length(S) - colonPos);
+      Result := '<span class="lbl">' + HtmlEncode(lbl) + ':</span>' +
+                '<span class="val">' + HtmlEncode(val) + '</span>';
+      Exit;
+    end;
+  end;
+
+  Result := HtmlEncode(S);
+end;
+
+procedure TMainForm.RebuildLogView;
+var
+  sb: TStringBuilder;
+  i: Integer;
+  CSS: string;
+const
+  CSS_DARK  = 'body{margin:0;padding:4px;background:#1a1a1a;color:#d4d4d4;' +
+              'font-family:Consolas,"Courier New",monospace;font-size:12px;line-height:1.4}' +
+              'div{padding:1px 2px;white-space:pre-wrap;word-break:break-word}' +
+              '.ts{color:#555}.inf{color:#4ec9b0;font-weight:bold}' +
+              '.dbg{color:#808080;font-weight:bold}.wrn{color:#ff8c00;font-weight:bold}' +
+              '.err{color:#f44747;font-weight:bold}.hdr{color:#569cd6;font-weight:bold}' +
+              '.lbl{color:#dcdcaa;font-weight:bold}.val{color:#ce9178}' +
+              '.ln-ok{background:#1b3a1b}.ln-wrn{background:#3a2800}.ln-err{background:#3a0000}';
+  CSS_LIGHT = 'body{margin:0;padding:4px;background:#fafafa;color:#1e1e1e;' +
+              'font-family:Consolas,"Courier New",monospace;font-size:12px;line-height:1.4}' +
+              'div{padding:1px 2px;white-space:pre-wrap;word-break:break-word}' +
+              '.ts{color:#999}.inf{color:#007070;font-weight:bold}' +
+              '.dbg{color:#505050;font-weight:bold}.wrn{color:#8a4000;font-weight:bold}' +
+              '.err{color:#cc0000;font-weight:bold}.hdr{color:#0000af;font-weight:bold}' +
+              '.lbl{color:#6b5a00;font-weight:bold}.val{color:#7a3030}' +
+              '.ln-ok{background:#dff0df}.ln-wrn{background:#fff3d0}.ln-err{background:#ffe8e8}';
+begin
+  if not Assigned(HtmlLog) or not Assigned(FLogHTML) then Exit;
+  if FDarkMode then CSS := CSS_DARK else CSS := CSS_LIGHT;
+  sb := TStringBuilder.Create;
+  try
+    sb.Append('<!DOCTYPE html><html><head><meta charset="UTF-8"><style>');
+    sb.Append(CSS);
+    sb.Append('</style></head><body>');
+    for i := 0 to FLogHTML.Count - 1 do
+      sb.Append(FLogHTML[i]);
+    sb.Append('</body></html>');
+    HtmlLog.LoadFromString(sb.ToString);
+    HtmlLog.VScrollBarPosition := HtmlLog.VScrollBarRange;
+  finally
+    sb.Free;
+  end;
 end;
 
 procedure TMainForm.WriteLogToFile(const LogLine: string);
 var
   LogStream: TFileStream;
-  AnsiLine: AnsiString;
+  LineBytes: TBytes;
 begin
   if FLogFileName = '' then
     Exit;
-    
   try
     if FileExists(FLogFileName) then
       LogStream := TFileStream.Create(FLogFileName, fmOpenWrite or fmShareDenyWrite)
     else
       LogStream := TFileStream.Create(FLogFileName, fmCreate or fmShareDenyWrite);
     try
-      AnsiLine := AnsiString(LogLine + #13#10);
-      LogStream.Seek(0, soFromEnd);
-      LogStream.WriteBuffer(AnsiLine[1], Length(AnsiLine));
+      LineBytes := TEncoding.UTF8.GetBytes(LogLine + sLineBreak);
+      LogStream.Seek(0, soEnd);
+      if Length(LineBytes) > 0 then
+        LogStream.WriteBuffer(LineBytes[0], Length(LineBytes));
     finally
       LogStream.Free;
     end;
@@ -1707,233 +1679,69 @@ end;
 
 procedure TMainForm.HandleLog(S: string; Level: TLogLevel = llInfo);
 var
-  timestamp: string;
-  levelStr: string;
+  timestamp, levelStr, LogLine: string;
   color: TColor;
-  LogLine: string;
-  i, startPos, colonPos: Integer;
-  textBefore, textAfter: string;
-  valueColor: TColor;
-  isHeader: Boolean;
+  lvlClass, lineClass, bodyHtml: string;
 begin
   timestamp := FormatDateTime('yyyy-mm-dd hh:nn:ss', Now);
-  
-  // Get log level format
   GetLogLevelFormat(Level, levelStr, color);
-  
-  // Build log line
   LogLine := '[' + timestamp + '] ' + levelStr + ' ' + S;
-  
-  // Clear old entries if more than 1000
-  if MemoLog.Lines.Count > 1000 then
-    MemoLog.Lines.Delete(0);
-  
-  // Add formatted text to memo with bold labels and colored values
-  MemoLog.SelStart := Length(MemoLog.Text);
-  
-  // For WARNING/ERROR - insert entire line with background via RTF
-  if Level = llWarning then
+
+  // Background thread: HtmlLog is not thread-safe.
+  // Write to file only and return without touching the UI.
+  if GetCurrentThreadId <> MainThreadID then
   begin
-    // Soft orange background for entire line via RTF
-    InsertRTFText(MemoLog, Format('{\rtf1\ansi{\colortbl;\red128\green128\blue128;\red0\green0\blue0;\red255\green220\blue180;}' +
-                                  '\highlight3\cf1 [%s] \cf2\b %s \cf0\b0\highlight0\par\pard}', 
-                                  [timestamp, levelStr + ' ' + S]));
-    
-    // Reset formatting after RTF insertion
-    MemoLog.SelAttributes.Color := clBlack;
-    MemoLog.SelAttributes.Style := [];
-    
-    // Write to file
-    WriteLogToFile(LogLine);
-    Exit;
-  end
-  else if Level = llError then
-  begin
-    // Soft red background for entire line via RTF
-    InsertRTFText(MemoLog, Format('{\rtf1\ansi{\colortbl;\red128\green128\blue128;\red0\green0\blue0;\red255\green200\blue200;}' +
-                                  '\highlight3\cf1 [%s] \cf2\b %s \cf0\b0\highlight0\par\pard}', 
-                                  [timestamp, levelStr + ' ' + S]));
-    
-    // Reset formatting after RTF insertion
-    MemoLog.SelAttributes.Color := clBlack;
-    MemoLog.SelAttributes.Style := [];
-    
-    // Write to file
     WriteLogToFile(LogLine);
     Exit;
   end;
-  
-  // Normal formatting for INFO/DEBUG
-  
-  // Check for success message (completed successfully, verification passed, ready, etc.)
-  if (Pos('successfully', LowerCase(S)) > 0) or
-     (Pos('verification passed', LowerCase(S)) > 0) or
-     (Pos('completed', LowerCase(S)) > 0) or
-     (Pos('success', LowerCase(S)) > 0) or
-     (Trim(LowerCase(S)) = 'ready!') then
-  begin
-    // Light green background for success
-    InsertRTFText(MemoLog, Format('{\rtf1\ansi{\colortbl;\red128\green128\blue128;\red0\green0\blue0;\red200\green255\blue200;}' +
-                                  '\highlight3\cf1 [%s] \cf2\b %s \cf0\b0\highlight0\par\pard}', 
-                                  [timestamp, levelStr + ' ' + S]));
-    
-    // Reset formatting after RTF insertion
-    MemoLog.SelAttributes.Color := clBlack;
-    MemoLog.SelAttributes.Style := [];
-    
-    // Write to file
-    WriteLogToFile(LogLine);
-    Exit;
-  end;
-  
-  // Add timestamp in gray
-  MemoLog.SelAttributes.Color := clGray;
-  MemoLog.SelAttributes.Style := [];
-  MemoLog.SelText := '[' + timestamp + '] ';
-  
-  // Add level in bold with original color
-  MemoLog.SelAttributes.Color := color;
-  MemoLog.SelAttributes.Style := [fsBold];
-  MemoLog.SelText := levelStr + ' ';
-  
-  // Check if this is a header line (=== Text ===)
-  isHeader := (Pos('===', S) = 1) or (Pos('---', S) = 1) or (Pos('***', S) = 1);
-  
-  if isHeader then
-  begin
-    // Bold header
-    MemoLog.SelAttributes.Color := clNavy;
-    MemoLog.SelAttributes.Style := [fsBold];
-    MemoLog.SelText := S + #13#10;
-  end
-  else
-  begin
-  
-  // Parse and format message (labels: bold, values: colored)
-  i := 1;
-  while i <= Length(S) do
-  begin
-    // Find next colon
-    colonPos := PosEx(':', S, i);
-    
-    if colonPos > 0 then
-    begin
-      // Extract text before colon (label)
-      textBefore := Trim(Copy(S, i, colonPos - i));
-      
-      // Check if it's a label (words possibly with spaces, but reasonable length)
-      if (Length(textBefore) > 0) and (Length(textBefore) < 60) and
-         (Pos('/', textBefore) = 0) and (Pos('\', textBefore) = 0) and
-         (Pos('http', LowerCase(textBefore)) = 0) then
-      begin
-        // Add any leading spaces
-        startPos := i;
-        while (startPos <= Length(S)) and (S[startPos] = ' ') do
-        begin
-          MemoLog.SelAttributes.Style := [];
-          MemoLog.SelAttributes.Color := clBlack;
-          MemoLog.SelText := ' ';
-          Inc(startPos);
-        end;
-        
-        // This is a label - make it bold
-        MemoLog.SelAttributes.Color := clBlack;
-        MemoLog.SelAttributes.Style := [fsBold];
-        MemoLog.SelText := textBefore + ':';
-        
-        // Find value after colon
-        i := colonPos + 1;
-        while (i <= Length(S)) and (S[i] = ' ') do Inc(i); // Skip spaces
-        
-        startPos := i;
-        // Extract value until comma, semicolon, or significant whitespace
-        while (i <= Length(S)) and not (S[i] in [',', ';', #13, #10]) do
-          Inc(i);
-        
-        textAfter := Trim(Copy(S, startPos, i - startPos));
-        
-        // Determine value color based on content
-        if (Pos('MB', UpperCase(textAfter)) > 0) or (Pos('GB', UpperCase(textAfter)) > 0) or 
-           (Pos('KB', UpperCase(textAfter)) > 0) or (Pos('TB', UpperCase(textAfter)) > 0) or
-           (Pos('%', textAfter) > 0) or (Pos('bytes', LowerCase(textAfter)) > 0) then
-          valueColor := clBlue  // Sizes and percentages
-        else if (Pos('OK', UpperCase(textAfter)) > 0) or (Pos('Success', textAfter) > 0) or
-                (Pos('Yes', textAfter) > 0) or (Pos('True', textAfter) > 0) or
-                (Pos('Healthy', textAfter) > 0) or
-                (Pos('enabled', LowerCase(textAfter)) > 0) or (Pos('active', LowerCase(textAfter)) > 0) then
-          valueColor := clGreen  // Success indicators
-        else if (Pos('Error', textAfter) > 0) or (Pos('Failed', textAfter) > 0) or
-                (Pos('No', textAfter) > 0) or (Pos('False', textAfter) > 0) or
-                (Pos('WARNING', UpperCase(textAfter)) > 0) or (Pos('CRITICAL', UpperCase(textAfter)) > 0) or
-                (Pos('[!]', textAfter) > 0) or (Pos('(empty)', textAfter) > 0) or
-                (Pos('disabled', LowerCase(textAfter)) > 0) or (Pos('invalid', LowerCase(textAfter)) > 0) then
-          valueColor := clRed  // Error indicators
-        else if (Pos('PhysicalDrive', textAfter) > 0) or (Pos('Drive ', textAfter) > 0) or
-                (Pos('\\?\', textAfter) > 0) or (Pos('PHYSICALDRIVE', UpperCase(textAfter)) > 0) then
-          valueColor := clPurple  // Drive names
-        else if (textAfter <> '') and (textAfter[1] in ['0'..'9']) then
-          valueColor := clNavy  // Numbers
-        else if Length(textAfter) > 0 then
-          valueColor := clTeal  // Other values
-        else
-          valueColor := clBlack;
-        
-        // Add space and value in color
-        if Length(textAfter) > 0 then
-        begin
-          MemoLog.SelAttributes.Style := [];
-          MemoLog.SelText := ' ';
-          
-          MemoLog.SelAttributes.Color := valueColor;
-          MemoLog.SelAttributes.Style := [];
-          MemoLog.SelText := textAfter;
-        end;
-      end
-      else
-      begin
-        // Not a label, just add as regular text
-        MemoLog.SelAttributes.Color := clBlack;
-        MemoLog.SelAttributes.Style := [];
-        MemoLog.SelText := textBefore + ':';
-        i := colonPos + 1;
-      end;
-    end
-    else
-    begin
-      // No more colons, add remaining text
-      textAfter := Copy(S, i, Length(S) - i + 1);
-      MemoLog.SelAttributes.Color := clBlack;
-      MemoLog.SelAttributes.Style := [];
-      MemoLog.SelText := textAfter;
-      Break;
-    end;
-  end;
-  
-  // Add newline
-  MemoLog.SelText := #13#10;
-  end;
-  
-  // Reset formatting
-  MemoLog.SelAttributes.Color := clBlack;
-  MemoLog.SelAttributes.Style := [];
-  
-  // Scroll to last line
-  MemoLog.SelStart := Length(MemoLog.Text);
-  MemoLog.Perform(EM_SCROLLCARET, 0, 0);
-  
-  // Write to file
+
   WriteLogToFile(LogLine);
+
+  if not Assigned(FLogHTML) then Exit;
+
+  // CSS class for the level badge
+  case Level of
+    llDebug:   lvlClass := 'dbg';
+    llWarning: lvlClass := 'wrn';
+    llError:   lvlClass := 'err';
+  else
+    lvlClass := 'inf';
+  end;
+
+  // Row background class
+  if Level = llWarning then
+    lineClass := ' class="ln-wrn"'
+  else if Level = llError then
+    lineClass := ' class="ln-err"'
+  else if (Pos('successfully', LowerCase(S)) > 0) or
+          (Pos('verification passed', LowerCase(S)) > 0) or
+          (Pos('completed', LowerCase(S)) > 0) or
+          (Trim(LowerCase(S)) = 'ready!') then
+    lineClass := ' class="ln-ok"'
+  else
+    lineClass := '';
+
+  bodyHtml := FormatLogMessageHtml(S);
+
+  FLogHTML.Add(
+    '<div' + lineClass + '>' +
+    '<span class="ts">[' + timestamp + ']</span> ' +
+    '<span class="' + lvlClass + '">' + HtmlEncode(levelStr) + '</span> ' +
+    bodyHtml +
+    '</div>'
+  );
+
+  while FLogHTML.Count > 1000 do
+    FLogHTML.Delete(0);
+
+  RebuildLogView;
 end;
+
 
 procedure TMainForm.HandleLogSimple(S: string);
 begin
   // Wrapper for SetDebug compatibility - uses llInfo for operation statistics
   HandleLog(S, llInfo);
-end;
-
-function TMainForm.ParseSize(const SizeStr: string; DefaultValue: Int64 = 512): Int64;
-begin
-  Result := TFileOperations.ParseSize(SizeStr, DefaultValue);
 end;
 
 procedure TMainForm.ButtonBrowseClick(Sender: TObject);
@@ -2029,7 +1837,11 @@ begin
       letters := Copy(ComboDevice.Items[idx], p1 + 1, p2 - p1 - 1);
       HandleLog('Selected device: ' + letters + ': -> ' + devPath, llInfo);
       
-      // Update device info label (используется уже полученная WMI информация)
+      // Run health/WMI analysis for this disk on first selection (lazy init)
+      if FHealthManager.GetStatus(diskNum) = dhsUnknown then
+        GetDiskInfoWMI(diskNum);
+
+      // Update device info label
       UpdateDeviceInfo;
       
       // Get disk size and analyze partitions
@@ -2048,12 +1860,12 @@ begin
       // Обновить Tooltip с health информацией
       if (diskNum >= 0) and (diskNum <= 9) then
       begin
-        HealthInfo := FDeviceHealthInfo[diskNum];
-        TooltipText := GetHealthStatusIcon(HealthInfo.Status) + ' ' + HealthInfo.Model;
+        HealthInfo := FHealthManager.GetHealthInfo(diskNum);
+        TooltipText := TDeviceHealthManager.StatusIcon(HealthInfo.Status) + ' ' + HealthInfo.Model;
         if HealthInfo.LastCheckTime > 0 then
         begin
-          TooltipText := TooltipText + #13#10 + 
-                        'Health: ' + GetHealthStatusIcon(HealthInfo.Status) + ' ';
+          TooltipText := TooltipText + #13#10 +
+                        'Health: ' + TDeviceHealthManager.StatusIcon(HealthInfo.Status) + ' ';
           if HealthInfo.Status = dhsHealthy then
             TooltipText := TooltipText + 'Healthy'
           else if HealthInfo.Status = dhsWarning then
@@ -2093,17 +1905,32 @@ end;
 
 function TMainForm.ExtractDiskNumberFromPath(const DevicePath: string): Integer;
 var
-  i: Integer;
+  i, j: Integer;
+  numStr: string;
 begin
   Result := -1;
-  
+  if DevicePath = '' then Exit;
+  // Scan backwards to find the last digit
+  j := 0;
   for i := Length(DevicePath) downto 1 do
   begin
-    if DevicePath[i] in ['0'..'9'] then
+    if CharInSet(DevicePath[i], ['0'..'9']) then
     begin
-      Result := StrToIntDef(Copy(DevicePath, i, Length(DevicePath) - i + 1), -1);
+      j := i;
       Break;
     end;
+  end;
+  if j = 0 then Exit;
+  // Walk backwards from j to find the start of the numeric run
+  i := j;
+  while (i > 1) and CharInSet(DevicePath[i - 1], ['0'..'9']) do
+    Dec(i);
+  // i..j is the numeric substring
+  numStr := Copy(DevicePath, i, j - i + 1);
+  try
+    Result := StrToInt(numStr);
+  except
+    Result := -1;
   end;
 end;
 
@@ -2116,18 +1943,6 @@ begin
   diskNum := ExtractDiskNumberFromCombo(ComboIndex);
   if diskNum >= 0 then
     Result := '\\?\PhysicalDrive' + IntToStr(diskNum);
-end;
-
-function TMainForm.GetDiskSizeViaWMI(DiskNumber: Integer): Int64;
-var
-  DevMgr: TDeviceManager;
-begin
-  DevMgr := TDeviceManager.Create;
-  try
-    Result := DevMgr.GetDiskSizeViaWMI(DiskNumber);
-  finally
-    DevMgr.Free;
-  end;
 end;
 
 function TMainForm.ExtractVolumeLetters(diskNum: Integer): string;
@@ -2161,37 +1976,31 @@ begin
   if UseWorker then
   begin
     {$IFDEF IMAGEWRITER_PRO}
-    if Assigned(FWorkerPipe) and FWorkerPipe.Connected then
+    HandleLog('Locking volume via service: ' + volDevice, llDebug);
+    Response := SendWorkerCommand('LOCKVOLUME|' + volDevice);
+    if Pos('OK', Response) > 0 then
     begin
-      HandleLog('Locking volume via worker: ' + volDevice, llDebug);
-      Response := SendWorkerCommand('LOCKVOLUME|' + volDevice);
+      HandleLog('Volume locked successfully via service', llDebug);
+      Response := SendWorkerCommand('DISMOUNTVOLUME|' + volDevice);
       if Pos('OK', Response) > 0 then
-      begin
-        HandleLog('Volume locked successfully via worker', llDebug);
-        Response := SendWorkerCommand('DISMOUNTVOLUME|' + volDevice);
-        if Pos('OK', Response) > 0 then
-          HandleLog('Volume dismounted successfully via worker', llDebug)
-        else
-          HandleLog('Dismount failed via worker: ' + Response, llWarning);
-        
-        SetLength(FVolumeHandles, Length(FVolumeHandles) + 1);
-        FVolumeHandles[High(FVolumeHandles)] := THandle(Ord(volLetter) or HANDLE_MARKER_WORKER_LOCKED);
-      end
+        HandleLog('Volume dismounted successfully via service', llDebug)
       else
-        HandleLog('Lock failed via worker: ' + Response, llWarning);
+        HandleLog('Dismount failed via service: ' + Response, llWarning);
+      
+      SetLength(FVolumeHandles, Length(FVolumeHandles) + 1);
+      FVolumeHandles[High(FVolumeHandles)] := THandle(Ord(volLetter) or HANDLE_MARKER_WORKER_LOCKED);
     end
     else
-    {$ENDIF}
+      HandleLog('Lock failed via service: ' + Response, llWarning);
+    {$ELSE}
+    volumeHandle := LockVolume(volDevice);
+    if volumeHandle <> INVALID_HANDLE_VALUE then
     begin
-      HandleLog('Worker not available for volume lock', llWarning);
-      volumeHandle := LockVolume(volDevice);
-      if volumeHandle <> INVALID_HANDLE_VALUE then
-      begin
-        DismountVolume(volumeHandle);
-        SetLength(FVolumeHandles, Length(FVolumeHandles) + 1);
-        FVolumeHandles[High(FVolumeHandles)] := volumeHandle;
-      end;
+      DismountVolume(volumeHandle);
+      SetLength(FVolumeHandles, Length(FVolumeHandles) + 1);
+      FVolumeHandles[High(FVolumeHandles)] := volumeHandle;
     end;
+    {$ENDIF}
   end
   else
   begin
@@ -2219,27 +2028,24 @@ begin
   if UseWorker and ((VolumeHandle and HANDLE_MARKER_WORKER_LOCKED) <> 0) then
   begin
     volLetter := Chr(VolumeHandle and $FF);
-    if not (volLetter in ['A'..'Z']) then
+    if not CharInSet(volLetter, ['A'..'Z']) then
     begin
       HandleLog('Invalid volume letter in handle: ' + IntToStr(Ord(volLetter)), llError);
       Exit;
     end;
     
-    volDevice := '\\.' + volLetter + ':';
+    volDevice := '\\.\'  + volLetter + ':';
     
     {$IFDEF IMAGEWRITER_PRO}
-    if Assigned(FWorkerPipe) and FWorkerPipe.Connected then
-    begin
-      HandleLog('Unlocking volume via worker: ' + volDevice, llDebug);
-      Response := SendWorkerCommand('UNLOCKVOLUME|' + volDevice);
-      if Pos('OK', Response) > 0 then
-        HandleLog('Volume unlocked successfully via worker', llDebug)
-      else
-        HandleLog('Unlock failed via worker: ' + Response, llWarning);
-    end
+    HandleLog('Unlocking volume via service: ' + volDevice, llDebug);
+    Response := SendWorkerCommand('UNLOCKVOLUME|' + volDevice);
+    if Pos('OK', Response) > 0 then
+      HandleLog('Volume unlocked successfully via service', llDebug)
     else
-    {$ENDIF}
+      HandleLog('Unlock failed via service: ' + Response, llWarning);
+    {$ELSE}
       HandleLog('Worker not available for volume unlock', llWarning);
+    {$ENDIF}
   end
   else
     UnlockVolume(VolumeHandle);
@@ -2252,20 +2058,21 @@ var
 begin
   Result := 0;
   
-  // Check if persistent worker is available (not IFDEF, check at runtime)
-  if Assigned(FWorkerPipe) and FWorkerPipe.Connected then
-  begin
-    try
-      Response := SendWorkerCommand('GETDISKSIZE|' + DevicePath);
-      Result := StrToInt64Def(Response, 0);
-      if Result > 0 then
-        HandleLog('Disk size from worker: ' + BytesToHuman(Result) + ' (' + IntToStr(Result) + ' bytes)', llDebug);
+  {$IFDEF IMAGEWRITER_PRO}
+  // In Pro edition, use service for privileged disk size query
+  try
+    Response := SendWorkerCommand('GETDISKSIZE|' + DevicePath);
+    Result := StrToInt64Def(Response, 0);
+    if Result > 0 then
+    begin
+      HandleLog('Disk size from service: ' + TFileOperations.BytesToHuman(Result) + ' (' + IntToStr(Result) + ' bytes)', llDebug);
       Exit;
-    except
-      on E: Exception do
-        HandleLog('Error getting disk size from worker: ' + E.Message, llError);
     end;
+  except
+    on E: Exception do
+      HandleLog('Error getting disk size from service: ' + E.Message, llError);
   end;
+  {$ENDIF}
   
   // Skip trying to open physical drives without admin rights
   if (Pos('PHYSICALDRIVE', UpperCase(DevicePath)) > 0) and not IsProcessElevated then
@@ -2405,7 +2212,7 @@ begin
     // Lock and dismount each volume
     for volIdx := 1 to Length(volumeLetters) do
     begin
-      if volumeLetters[volIdx] in ['A'..'Z'] then
+      if CharInSet(volumeLetters[volIdx], ['A'..'Z']) then
       begin
         volLetter := volumeLetters[volIdx];
         volDevice := '\\.\' + volLetter + ':';
@@ -2507,15 +2314,8 @@ end;
 
 procedure TMainForm.AddFormattedLogMessage(const Msg: string; TextColor: TColor; IsBold: Boolean = True);
 begin
-  MemoLog.SelStart := Length(MemoLog.Text);
-  MemoLog.SelAttributes.Color := TextColor;
-  if IsBold then
-    MemoLog.SelAttributes.Style := [fsBold]
-  else
-    MemoLog.SelAttributes.Style := [];
-  MemoLog.Lines.Add(Msg);
-  MemoLog.SelAttributes.Color := clBlack;
-  MemoLog.SelAttributes.Style := [];
+  // Colors and bold style are now expressed through HTML; delegate to HandleLog
+  HandleLog(Msg, llInfo);
 end;
 
 // Helper: Scan drive letters A-Z and build list of drive|volLink|size
@@ -2523,9 +2323,8 @@ procedure TMainForm.ScanDriveLetters(List: TStringList);
 var
   drive: Char;
   driveType: UINT;
-  volName, volLink, entry: string;
-  sizeInt, off, ln: Int64;
-  h: THandle;
+  volLink, entry, devPath: string;
+  sizeInt: Int64;
   foundCount: Integer;
 begin
   foundCount := 0;
@@ -2537,47 +2336,30 @@ begin
     driveType := GetDriveType(PChar(drive + ':\\'));
     if driveType in [DRIVE_FIXED, DRIVE_REMOVABLE] then
     begin
-      // Skip FIXED drives if checkbox not checked
-      if (driveType = DRIVE_FIXED) and (not CheckShowFixed.Checked) then
+      // Skip FIXED drives if checkbox not checked (use captured FShowFixed, thread-safe)
+      if (driveType = DRIVE_FIXED) and (not FShowFixed) then
         Continue;
         
-      SetLength(volName, 1024);
-      if JGetVolumeNameForVolumeMountPoint(PChar(drive + ':\\'), PChar(volName), Length(volName)) then
-      begin
-        try
-          volName := StrPas(PChar(volName));
-          volLink := NativeReadLink('\\??\\' + Copy(volName, 5, Length(volName) - 5));
-          sizeInt := DriveTotalBytes(drive);
-        except
-          on E: Exception do
-          begin
-            HandleLog('Error reading drive ' + drive + ': ' + E.Message, llDebug);
-            sizeInt := 0;
-            volLink := '';
-            Continue;
-          end;
-        end;
-        
-        // Always use GetDiskExtents to get accurate volLink and size
-        h := CreateFile(PChar('\\.\' + drive + ':'), GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-        if h <> INVALID_HANDLE_VALUE then
-        begin
-          try
-            if GetDiskExtents(h, volLink, off, ln) then
-            begin
-              if (sizeInt = 0) and (ln > 0) then
-                sizeInt := ln;
-            end;
-          finally
-            CloseHandle(h);
-          end;
-        end;
+      // QueryDosDevice reads NT namespace only - no media access, instant even
+      // for empty card readers (GetVolumeNameForVolumeMountPoint blocks 10-15 s).
+      SetLength(devPath, 1024);
+      volLink := drive + ':';
+      if Windows.QueryDosDevice(PChar(volLink), PChar(devPath), 1024) <> 0 then
+        volLink := StrPas(PChar(devPath))
+      else
+        volLink := '';
 
-        entry := drive + '|' + volLink + '|' + IntToStr(sizeInt);
-        List.Add(entry);
-        HandleLog('Found drive ' + drive + ': -> ' + volLink + ' (' + BytesToHuman(sizeInt) + ')', llDebug);
-        Inc(foundCount);
-      end;
+      // GetDiskFreeSpace blocks 10-15 s on empty REMOVABLE drives (no media).
+      // Use 0; actual disk size comes from GetPhysicalDiskSize for FIXED drives.
+      if driveType = DRIVE_FIXED then
+        sizeInt := DriveTotalBytes(drive)
+      else
+        sizeInt := 0;
+
+      entry := drive + '|' + volLink + '|' + IntToStr(sizeInt);
+      List.Add(entry);
+      HandleLog('Found drive ' + drive + ': -> ' + volLink + ' (' + TFileOperations.BytesToHuman(sizeInt) + ')', llDebug);
+      Inc(foundCount);
     end;
   end;
   
@@ -2619,50 +2401,65 @@ begin
       sizeInt := 0;
     end;
 
-    h := CreateFile(PChar('\\.\' + drive + ':'), GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-    try
-      devPath := '';
-      off := 0;
-      ln := 0;
-      
-      if (h <> INVALID_HANDLE_VALUE) and GetDiskExtents(h, devPath, off, ln) then
+    // Fast path: extract disk# from QueryDosDevice path without opening a handle.
+    // QueryDosDevice returns \Device\HarddiskX\PartitionY or \Device\HarddiskX\DRY.
+    // CreateFile on empty removable drives (card readers) blocks for 7-15 seconds.
+    numStr := '';
+    p1 := Pos('Harddisk', volLink);
+    if p1 > 0 then
+    begin
+      for i := p1 + 8 to Length(volLink) do
       begin
-        if ln > 0 then
-          sizeInt := ln;
-        HandleLog('Drive ' + drive + ': GetDiskExtents -> ' + devPath + ' (offset: ' + IntToStr(off) + ', length: ' + IntToStr(ln) + ')', llDebug);
-        
-        p1 := Pos('Harddisk', devPath);
-        numStr := '';
-        if p1 > 0 then
-        begin
-          for i := p1 + 8 to Length(devPath) do
-          begin
-            if devPath[i] in ['0'..'9'] then
-              numStr := numStr + devPath[i]
-            else
-              Break;
-          end;
-        end;
-      end
-      else
-      begin
-        HandleLog('Drive ' + drive + ': GetDiskExtents failed, using fallback from volume link', llDebug);
-        p1 := Pos('Harddisk', volLink);
-        numStr := '';
-        if p1 > 0 then
-        begin
-          for i := p1 + 8 to Length(volLink) do
-          begin
-            if volLink[i] in ['0'..'9'] then
-              numStr := numStr + volLink[i]
-            else
-              Break;
-          end;
-        end;
+        if CharInSet(volLink[i], ['0'..'9']) then
+          numStr := numStr + volLink[i]
+        else
+          Break;
       end;
-    finally
-      if h <> INVALID_HANDLE_VALUE then
-        CloseHandle(h);
+    end;
+
+    if numStr <> '' then
+      HandleLog('Drive ' + drive + ': disk# from device path -> disk' + numStr, llDebug)
+    else
+    begin
+      // REMOVABLE drives whose device path is HarddiskVolumeX (e.g. empty card reader)
+      // do NOT expose a disk# in the path.  Opening \\.\E: with GENERIC_READ to call
+      // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS blocks 6-15 s when no media is present.
+      // Fix: open REMOVABLE volumes with 0 access (no read rights needed).
+      // 0-access CreateFile on an empty card reader returns INVALID_HANDLE_VALUE instantly.
+      // 0-access CreateFile on a flash drive WITH media succeeds; GetDiskExtents works
+      // because IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS is declared FILE_ANY_ACCESS.
+      // FIXED drives with dynamic/RAID volumes still use GENERIC_READ (existing path).
+      if GetDriveType(PChar(string(drive) + ':\\')) = DRIVE_REMOVABLE then
+        h := CreateFile(PChar('\\.\' + drive + ':'), 0,
+                        FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0)
+      else
+        h := CreateFile(PChar('\\.\' + drive + ':'), GENERIC_READ,
+                        FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+      try
+        devPath := '';
+        off := 0;
+        ln := 0;
+        if (h <> INVALID_HANDLE_VALUE) and GetDiskExtents(h, devPath, off, ln) then
+        begin
+          if ln > 0 then
+            sizeInt := ln;
+          HandleLog('Drive ' + drive + ': GetDiskExtents -> ' + devPath + ' (offset: ' + IntToStr(off) + ', length: ' + IntToStr(ln) + ')', llDebug);
+          p1 := Pos('Harddisk', devPath);
+          if p1 > 0 then
+            for i := p1 + 8 to Length(devPath) do
+            begin
+              if CharInSet(devPath[i], ['0'..'9']) then
+                numStr := numStr + devPath[i]
+              else
+                Break;
+            end;
+        end
+        else
+          HandleLog('Drive ' + drive + ': GetDiskExtents failed, volume type unsupported', llDebug);
+      finally
+        if h <> INVALID_HANDLE_VALUE then
+          CloseHandle(h);
+      end;
     end;
 
     if numStr <> '' then
@@ -2672,7 +2469,7 @@ begin
       begin
         mapLetters.Values[numStr] := driveStr;
         mapSize.Values[numStr] := IntToStr(sizeInt);
-        HandleLog('Mapped disk #' + numStr + ' -> drive ' + driveStr + ' (' + BytesToHuman(sizeInt) + ')', llDebug);
+        HandleLog('Mapped disk #' + numStr + ' -> drive ' + driveStr + ' (' + TFileOperations.BytesToHuman(sizeInt) + ')', llDebug);
       end
       else
       begin
@@ -2690,94 +2487,134 @@ end;
 // Helper: Build ComboDevice items from physical disk mapping
 procedure TMainForm.BuildDeviceComboItems(mapLetters, mapSize: TStringList);
 var
-  num, idx: Integer;
-  numStr: string;
+  num, idx, i: Integer;
+  numStr, letters: string;
   diskSize: Int64;
+  hasFixedDrive: Boolean;
 begin
   HandleLog('Building device list...', llDebug);
-  
+
   for num := 0 to 64 do
   begin
     numStr := IntToStr(num);
     idx := mapLetters.IndexOfName(numStr);
-    
+
     if idx >= 0 then
     begin
-      // Try to get size via WMI first (works without admin rights)
-      diskSize := GetDiskSizeViaWMI(num);
-      
-      // If WMI failed, try IOCTL (requires admin rights)
-      if diskSize <= 0 then
-        diskSize := GetPhysicalDiskSize('\\?\PhysicalDrive' + numStr);
-      
-      // If both failed, use partition extent size as fallback
+      letters := mapLetters.Values[numStr];
+
+      // Check whether any associated drive is FIXED (non-removable with media).
+      // GetDriveType is always instant - does not access drive media.
+      // For FIXED drives we call GetPhysicalDiskSize (fast IOCTL, < 100ms).
+      // For REMOVABLE drives with no media the same IOCTL blocks 7-15 seconds,
+      // so we skip it and use the size already collected during the drive scan.
+      hasFixedDrive := False;
+      for i := 1 to Length(letters) do
+      begin
+        if CharInSet(letters[i], ['A'..'Z']) then
+          if GetDriveType(PChar(string(letters[i]) + ':\\')) = DRIVE_FIXED then
+          begin
+            hasFixedDrive := True;
+            Break;
+          end;
+      end;
+
+      if hasFixedDrive then
+        diskSize := GetPhysicalDiskSize('\\?\PhysicalDrive' + numStr)
+      else
+        diskSize := StrToInt64Def(mapSize.Values[numStr], 0);
+
       if diskSize <= 0 then
         diskSize := StrToInt64Def(mapSize.Values[numStr], 0);
 
-      ComboDevice.Items.Add('#' + numStr + ' [' + mapLetters.Values[numStr] + ':' + BytesShort(diskSize) + ']');
-      HandleLog('Added to list: PhysicalDrive' + numStr + ' [' + mapLetters.Values[numStr] + '] ' + BytesToHuman(diskSize), llDebug);
-      
-      // Выполнить диагностику здоровья при обнаружении диска
-      GetDiskInfoWMI(num);
+      ComboDevice.Items.Add('#' + numStr + ' [' + letters + ':' + BytesShort(diskSize) + ']');
+      HandleLog('Added to list: PhysicalDrive' + numStr + ' [' + letters + '] ' + TFileOperations.BytesToHuman(diskSize), llDebug);
+      // Health analysis deferred to ComboDeviceChange (lazy, per-selection)
     end;
   end;
 end;
 
 procedure TMainForm.PopulateDevices;
-var
-  List, Devs, mapLetters, mapSize: TStringList;
+begin
+  // Re-entry guard: only one scan at a time.
+  if FScanning then Exit;
+  FScanning := True;
+
+  // Pre-load the volume API on the main thread; result is read-only in the thread.
+  LoadVolume;
+
+  // Capture UI state before handing off to the background thread.
+  FShowFixed := CheckShowFixed.Checked;
+
+  // Allocate data buckets for the scan thread.
+  FreeAndNil(FScanList);
+  FreeAndNil(FScanMapLetters);
+  FreeAndNil(FScanMapSize);
+  FScanList       := TStringList.Create;
+  FScanMapLetters := TStringList.Create;
+  FScanMapSize    := TStringList.Create;
+
+  // Clear combo on the main thread while we are still here.
+  ComboDevice.Items.Clear;
+
+  // Show the loader overlay.
+  if not Assigned(FLoaderForm) then
+    FLoaderForm := TLoaderForm.Create(nil);
+  FLoaderForm.ShowOver(Self);
+
+  // Terminate any previous scan that is still somehow running.
+  if Assigned(FScanThread) then
+    FScanThread.Terminate;
+
+  // Start the background scan thread.
+  FScanThread := TDeviceScanThread.Create(Self);
+  TDeviceScanThread(FScanThread).Start;
+end;
+
+{ Called from TDeviceScanThread.DoUIComplete via Synchronize – runs on main thread. }
+procedure TMainForm.FinishDeviceScan;
 begin
   ComboDevice.Items.BeginUpdate;
   try
-    ComboDevice.Items.Clear;
-    LoadVolume;
-    
-    List := TStringList.Create;
-    try
-      // Step 1: Scan drive letters A-Z
-      ScanDriveLetters(List);
-      
-      // Step 2: Map drive letters to physical disk numbers
-      Devs := TStringList.Create;
-      mapLetters := TStringList.Create;
-      mapSize := TStringList.Create;
-      try
-        NativeDir('\Device', Devs);
-        MapDrivesToPhysicalDisks(List, mapLetters, mapSize);
-        
-        // Step 3: Build ComboDevice items from mapping
-        BuildDeviceComboItems(mapLetters, mapSize);
-      finally
-        Devs.Free;
-        mapLetters.Free;
-        mapSize.Free;
-      end;
-    finally
-      List.Free;
-    end;
-
-    if ComboDevice.Items.Count > 0 then
-    begin
-      ComboDevice.ItemIndex := 0;
-      HandleLog('Total physical disks available: ' + IntToStr(ComboDevice.Items.Count), llInfo);
-      ComboDeviceChange(nil); // Trigger auto-calculation of BS
-    end
-    else
-      HandleLog('No physical disks detected!', llWarning);
+    BuildDeviceComboItems(FScanMapLetters, FScanMapSize);
   finally
     ComboDevice.Items.EndUpdate;
   end;
+
+  if ComboDevice.Items.Count > 0 then
+  begin
+    ComboDevice.ItemIndex := 0;
+    HandleLog('Total physical disks available: ' + IntToStr(ComboDevice.Items.Count), llInfo);
+    ComboDeviceChange(nil);
+  end
+  else
+    HandleLog('No physical disks detected!', llWarning);
+
+  // Hide and destroy the loader overlay.
+  if Assigned(FLoaderForm) then
+  begin
+    FLoaderForm.HideLoader;
+    FreeAndNil(FLoaderForm);
+  end;
+
+  FScanning := False;
+end;
+
+{ Posted by TDeviceScanThread.Execute after it returns – safe to free the thread object. }
+procedure TMainForm.WMScanDone(var Msg: TMessage);
+begin
+  if Assigned(FScanThread) then
+    FreeAndNil(FScanThread);
+  // Free shared scan lists – no longer needed after FinishDeviceScan ran.
+  FreeAndNil(FScanList);
+  FreeAndNil(FScanMapLetters);
+  FreeAndNil(FScanMapSize);
 end;
 
 function TMainForm.BuildWriteConfirmationMessage(const ImageFile, DeviceName: string): string;
 begin
   Result := TValidationHelper.BuildWriteConfirmationMessage(
     ImageFile, DeviceName, FLastPartitionCount, FLastPartitionTableType, FLastPartitions);
-end;
-
-function TMainForm.BytesToHuman(Bytes: Int64): string;
-begin
-  Result := TFileOperations.BytesToHuman(Bytes);
 end;
 
 function TMainForm.BytesShort(Bytes: Int64): string;
@@ -2808,7 +2645,7 @@ var
   ProgMgr: TProgressManager;
   shouldLog: Boolean;
 begin
-  blockSize := ParseSize(EditBS.Text, 512);
+  blockSize := TFileOperations.ParseSize(EditBS.Text, 512);
   if blockSize > 0 then
     blocks := Progress div blockSize
   else
@@ -2828,13 +2665,13 @@ begin
     shouldLog := FDebugMode and (ProgMgr.ShouldUpdate or (FLastProgress = 0));
     
     if shouldLog then
-      HandleLog('UpdateProgress: Progress=' + BytesToHuman(Progress) + ', FTotalBytes=' + BytesToHuman(FTotalBytes) + ', blocks=' + IntToStr(blocks), llDebug);
+      HandleLog('UpdateProgress: Progress=' + TFileOperations.BytesToHuman(Progress) + ', FTotalBytes=' + TFileOperations.BytesToHuman(FTotalBytes) + ', blocks=' + IntToStr(blocks), llDebug);
       
     // Log progress every 10000 blocks
     if (blocks > 0) and ((blocks - FLastLogProgress) >= 10000) then
     begin
       FLastLogProgress := blocks;
-      HandleLog('Progress: ' + IntToStr(blocks) + ' blocks (' + BytesToHuman(Progress) + ')', llDebug);
+      HandleLog('Progress: ' + IntToStr(blocks) + ' blocks (' + TFileOperations.BytesToHuman(Progress) + ')', llDebug);
     end;
     
     // Update progress bar
@@ -2846,7 +2683,7 @@ begin
         begin
           totalBytes := cnt64 * blockSize;
           if shouldLog then
-            HandleLog('Progress calculation: cnt64=' + IntToStr(cnt64) + ' blocks, totalBytes=' + BytesToHuman(totalBytes) + ', Progress=' + BytesToHuman(Progress), llDebug);
+            HandleLog('Progress calculation: cnt64=' + IntToStr(cnt64) + ' blocks, totalBytes=' + TFileOperations.BytesToHuman(totalBytes) + ', Progress=' + TFileOperations.BytesToHuman(Progress), llDebug);
           
           ProgressBar.MaxValue := 1000;
           percent := ProgMgr.CalculatePercent(blocks, cnt64, ProgressBar.MaxValue);
@@ -2963,8 +2800,7 @@ begin
   end;
 
   FTotalBytes := 0;
-  
-  // Display operation result
+  ProgressBar.Progress := 0;
   if FOperationSuccess then
   begin
     AddFormattedLogMessage('=== Operation completed successfully ===', clGreen);
@@ -3131,11 +2967,26 @@ begin
   if Assigned(FThread) then
   begin
     HandleLog('Cancelling operation...', llWarning);
-    
+
+    {$IFDEF IMAGEWRITER_PRO}
+    // Service write thread: terminate the thread AND signal the pipe so the
+    // blocking ReceiveMessage in WriteToDevice returns immediately.
+    if FThread is TServiceWriteThread then
+    begin
+      FThread.Terminate;
+      if Assigned(GServiceWriteClient) then
+        GServiceWriteClient.RequestCancel;
+      Result := True;
+      Exit;
+    end;
+    {$ENDIF}
+
     // If using worker IPC thread, send cancel message
+    {$IFNDEF IMAGEWRITER_PRO}
     if FThread is TWorkerIPCThread then
       TWorkerIPCThread(FThread).SendCancel
     else
+    {$ENDIF}
       FThread.Terminate;
     Result := True;
     Exit;
@@ -3151,6 +3002,7 @@ begin
 end;
 
 // Helper: Initialize UI for operation start
+{$IFNDEF IMAGEWRITER_PRO}
 procedure TMainForm.InitializeOperationUI(isWriteMode: Boolean);
 begin
   FStartTime := Now;
@@ -3177,7 +3029,9 @@ begin
   end;
   HandleLog('DEBUG: Current Panels[3].Text = ' + StatusBar.Panels[3].Text, llDebug);
 end;
+{$ENDIF}
 
+{$IFNDEF IMAGEWRITER_PRO}
 // Helper: Launch elevated worker process
 function TMainForm.LaunchElevatedWorker(isWriteMode: Boolean; const devicePath: string): Boolean;
 var
@@ -3201,7 +3055,7 @@ begin
 
   WorkerParams.DevicePath := devicePath;
   WorkerParams.FilePath := EditIn.Text;
-  blockSize := ParseSize(EditBS.Text, 512);
+  blockSize := TFileOperations.ParseSize(EditBS.Text, 512);
   WorkerParams.BlockSize := blockSize;
   WorkerParams.Count := StrToInt64Def(Trim(EditCount.Text), 0);
   WorkerParams.Seek := StrToInt64Def(Trim(EditSeek.Text), 0);
@@ -3244,13 +3098,15 @@ begin
   // Initialize UI for operation
   InitializeOperationUI(isWriteMode);
   
-  // Create IPC thread to communicate with worker
+  // Create IPC thread and start it (Start is no longer called inside the constructor).
   FThread := TWorkerIPCThread.Create(Self, PipeName, FWorkerProcess, isWriteMode, EditIn.Text, blockSize);
+  FThread.Start;
   FWorkerProcess := 0;
 
   UpdateButtonCaption;
   Result := True;
 end;
+{$ENDIF} // IMAGEWRITER_PRO
 
 // Helper: Validate write operation parameters
 function TMainForm.ValidateWriteOperation(const inFile, devicePath: string; blockSize: Int64): Boolean;
@@ -3291,639 +3147,72 @@ begin
   // devicePath is empty for read operations
   if devicePath <> '' then
     RestoreVolume(devicePath);
-    
+
   FOperationInProgress := False;
-  
-  // Write operations use UpdateButtonCaption, read operations use ShowOperationResult
+
   if devicePath <> '' then
-    UpdateButtonCaption
+  begin
+    // Write path: full completion UI (taskbar, FlashWindow, log, sound, auto-eject)
+    FinalizeOperation;
+    UpdateButtonCaption;
+  end
   else
+    // Read path: ShowOperationResult handles taskbar, log, statusbar, UpdateButtonCaption
     ShowOperationResult;
 end;
 
-procedure TMainForm.HandleZipWrite(const inFile, devicePath: string; blockSize: Int64);
+{$IFDEF IMAGEWRITER_PRO}
+// Called by TServiceClient after each block during archive writes (main-thread path).
+// Must NOT be used from background threads — TServiceWriteThread uses its own
+// OnServiceProgress callback instead.
+procedure TMainForm.HandleServiceProgress(BytesWritten: Int64);
+begin
+  UpdateProgress(BytesWritten);
+  Application.ProcessMessages;
+  if FCancelRequested and Assigned(GServiceWriteClient) then
+    GServiceWriteClient.RequestCancel;
+end;
+{$ENDIF}
+
+procedure TMainForm.HandleArchiveWrite(const inFile, devicePath: string; blockSize: Int64; Format: TArchiveWriteFormat);
+const
+  FormatName: array[TArchiveWriteFormat] of string = (
+    'ZIP', 'GZIP', 'XZ', 'BZIP2', 'tar.gz', 'tar.xz', '7z');
 var
   fileStream: TFileStream;
+  midStream: TStream;
+  decompStream: TStream;
   zipStream: TZipInputStream;
-  diskSize, count: Int64;
-begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
-                mtWarning, [mbYes, mbNo], 0) <> mrYes then
-  begin
-    HandleLog('Archive write cancelled by user', llWarning);
-    Exit;
-  end;
-  
-  HandleLog('Using streaming ZIP decompression...', llInfo);
-  FStartTime := Now;
-  FLastProgress := 0;
-  FLastUpdateTime := Now;
-  
-  TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
-  FCancelRequested := False;
-  FOperationInProgress := True;
-  UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
-  PrepareVolumeForWrite(devicePath);
-
-  try
-    if not EnsureNetworkShareAccess(inFile) then
-    begin
-      HandleLog('Network folder access error: ' + inFile, llError);
-      FOperationSuccess := False;
-      Exit;
-    end;
-    fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
-    try
-      zipStream := TZipInputStream.Create(fileStream);
-      try
-        diskSize := (zipStream as TZipInputStream).UncompressedSize;
-        if diskSize > 0 then
-        begin
-          HandleLog('Uncompressed size: ' + BytesToHuman(diskSize), llInfo);
-          FTotalBytes := diskSize;
-          count := diskSize div blockSize;
-          if (diskSize mod blockSize) <> 0 then
-            Inc(count);
-          EditCount.Text := IntToStr(count);
-          HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks (based on archive size)', llDebug);
-        end;
-        if not StreamingCopyToDevice(zipStream, devicePath, blockSize, diskSize) then
-        begin
-          HandleLog('Streaming copy failed', llError);
-          FOperationSuccess := False;
-        end
-        else if FCancelRequested then
-        begin
-          HandleLog('=== ZIP decompression cancelled ===', llWarning);
-          FOperationSuccess := False;
-        end
-        else
-        begin
-          HandleLog('=== ZIP decompression completed successfully ===', llInfo);
-          FOperationSuccess := True;
-        end;
-      finally
-        try
-          zipStream.Free;
-        except
-          // Ignore errors when closing stream during cancel
-        end;
-      end;
-    finally
-      try
-        fileStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
-    end;
-  except
-    on E: Exception do
-    begin
-      HandleLog('' + E.Message, llError);
-      FOperationSuccess := False;
-    end;
-  end;
-  
-  FinalizeArchiveOperation(devicePath);
-end;
-
-procedure TMainForm.HandleGZipWrite(const inFile, devicePath: string; blockSize: Int64);
-var
-  fileStream: TFileStream;
   gzipStream: TGZipInputStream;
-  diskSize, deviceSize, count: Int64;
-begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
-                mtWarning, [mbYes, mbNo], 0) <> mrYes then
-  begin
-    HandleLog('Archive write cancelled by user', llWarning);
-    Exit;
-  end;
-  
-  HandleLog('Using streaming GZIP decompression...', llInfo);
-  FStartTime := Now;
-  FLastProgress := 0;
-  FLastUpdateTime := Now;
-  
-  TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
-  FCancelRequested := False;
-  FOperationInProgress := True;
-  UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
-  PrepareVolumeForWrite(devicePath);
-
-  try
-    if not EnsureNetworkShareAccess(inFile) then
-    begin
-      HandleLog('Network folder access error: ' + inFile, llError);
-      FOperationSuccess := False;
-      Exit;
-    end;
-    fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
-    try
-      gzipStream := TGZipInputStream.Create(fileStream);
-      try
-        diskSize := fileStream.Size * 3;
-        HandleLog('Estimated uncompressed size (GZIP): ' + BytesToHuman(diskSize) + ' (based on 3:1 ratio)', llInfo);
-        
-        deviceSize := GetPhysicalDiskSize(devicePath);
-        if (deviceSize > 0) and (diskSize > deviceSize) then
-        begin
-          diskSize := deviceSize;
-          HandleLog('Using device size instead: ' + BytesToHuman(diskSize), llInfo);
-        end;
-        
-        FTotalBytes := diskSize;
-        if diskSize > 0 then
-        begin
-          count := diskSize div blockSize;
-          if (diskSize mod blockSize) <> 0 then
-            Inc(count);
-          EditCount.Text := IntToStr(count);
-          HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks (estimated)', llDebug);
-        end;
-        if not StreamingCopyToDevice(gzipStream, devicePath, blockSize, diskSize) then
-        begin
-          HandleLog('Streaming copy failed', llError);
-          FOperationSuccess := False;
-        end
-        else if FCancelRequested then
-        begin
-          HandleLog('=== GZIP decompression cancelled ===', llWarning);
-          FOperationSuccess := False;
-        end
-        else
-        begin
-          HandleLog('=== GZIP decompression completed successfully ===', llInfo);
-          FOperationSuccess := True;
-        end;
-      finally
-        try
-          gzipStream.Free;
-        except
-          // Ignore errors when closing stream during cancel
-        end;
-      end;
-    finally
-      try
-        fileStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
-    end;
-  except
-    on E: Exception do
-    begin
-      HandleLog('' + E.Message, llError);
-      FOperationSuccess := False;
-    end;
-  end;
-  
-  FinalizeArchiveOperation(devicePath);
-end;
-
-procedure TMainForm.HandleXZWrite(const inFile, devicePath: string; blockSize: Int64);
-var
-  fileStream: TFileStream;
   xzStream: TXZInputStream;
-  diskSize, deviceSize, count: Int64;
-begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
-                mtWarning, [mbYes, mbNo], 0) <> mrYes then
-  begin
-    HandleLog('Archive write cancelled by user', llWarning);
-    Exit;
-  end;
-  
-  HandleLog('Using streaming XZ decompression...', llInfo);
-  FStartTime := Now;
-  FLastProgress := 0;
-  FLastUpdateTime := Now;
-  
-  TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
-  FCancelRequested := False;
-  FOperationInProgress := True;
-  UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
-  PrepareVolumeForWrite(devicePath);
-
-  try
-    if not EnsureNetworkShareAccess(inFile) then
-    begin
-      HandleLog('Network folder access error: ' + inFile, llError);
-      FOperationSuccess := False;
-      Exit;
-    end;
-    fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
-    try
-      xzStream := TXZInputStream.Create(fileStream);
-      try
-        // XZ typically has better compression ratio (4:1 or better)
-        diskSize := fileStream.Size * 4;
-        HandleLog('Estimated uncompressed size (XZ): ' + BytesToHuman(diskSize) + ' (based on 4:1 ratio)', llInfo);
-        
-        deviceSize := GetPhysicalDiskSize(devicePath);
-        if (deviceSize > 0) and (diskSize > deviceSize) then
-        begin
-          diskSize := deviceSize;
-          HandleLog('Using device size instead: ' + BytesToHuman(diskSize), llInfo);
-        end;
-        
-        FTotalBytes := diskSize;
-        if diskSize > 0 then
-        begin
-          count := diskSize div blockSize;
-          if (diskSize mod blockSize) <> 0 then
-            Inc(count);
-          EditCount.Text := IntToStr(count);
-          HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks (estimated)', llDebug);
-        end;
-        if not StreamingCopyToDevice(xzStream, devicePath, blockSize, diskSize) then
-        begin
-          HandleLog('Streaming copy failed', llError);
-          FOperationSuccess := False;
-        end
-        else if FCancelRequested then
-        begin
-          HandleLog('=== XZ decompression cancelled ===', llWarning);
-          FOperationSuccess := False;
-        end
-        else
-        begin
-          HandleLog('=== XZ decompression completed successfully ===', llInfo);
-          FOperationSuccess := True;
-        end;
-      finally
-        try
-          xzStream.Free;
-        except
-          // Ignore errors when closing stream during cancel
-        end;
-      end;
-    finally
-      try
-        fileStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
-    end;
-  except
-    on E: Exception do
-    begin
-      HandleLog('' + E.Message, llError);
-      FOperationSuccess := False;
-    end;
-  end;
-  
-  FinalizeArchiveOperation(devicePath);
-end;
-
-procedure TMainForm.HandleBZip2Write(const inFile, devicePath: string; blockSize: Int64);
-var
-  fileStream: TFileStream;
   bzip2Stream: TBZip2InputStream;
-  diskSize, deviceSize, count: Int64;
-begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
-                mtWarning, [mbYes, mbNo], 0) <> mrYes then
-  begin
-    HandleLog('Archive write cancelled by user', llWarning);
-    Exit;
-  end;
-  
-  HandleLog('Using streaming BZIP2 decompression...', llInfo);
-  FStartTime := Now;
-  FLastProgress := 0;
-  FLastUpdateTime := Now;
-  
-  TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
-  FCancelRequested := False;
-  FOperationInProgress := True;
-  UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
-  PrepareVolumeForWrite(devicePath);
-
-  try
-    if not EnsureNetworkShareAccess(inFile) then
-    begin
-      HandleLog('Network folder access error: ' + inFile, llError);
-      FOperationSuccess := False;
-      Exit;
-    end;
-    fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
-    try
-      bzip2Stream := TBZip2InputStream.Create(fileStream);
-      try
-        // BZIP2 typically has ~3:1 compression ratio
-        diskSize := fileStream.Size * 3;
-        HandleLog('Estimated uncompressed size (BZIP2): ' + BytesToHuman(diskSize) + ' (based on 3:1 ratio)', llInfo);
-        
-        deviceSize := GetPhysicalDiskSize(devicePath);
-        if (deviceSize > 0) and (diskSize > deviceSize) then
-        begin
-          diskSize := deviceSize;
-          HandleLog('Using device size instead: ' + BytesToHuman(diskSize), llInfo);
-        end;
-        
-        FTotalBytes := diskSize;
-        if diskSize > 0 then
-        begin
-          count := diskSize div blockSize;
-          if (diskSize mod blockSize) <> 0 then
-            Inc(count);
-          EditCount.Text := IntToStr(count);
-          HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks (estimated)', llDebug);
-        end;
-        if not StreamingCopyToDevice(bzip2Stream, devicePath, blockSize, diskSize) then
-        begin
-          HandleLog('Streaming copy failed', llError);
-          FOperationSuccess := False;
-        end
-        else if FCancelRequested then
-        begin
-          HandleLog('=== BZIP2 decompression cancelled ===', llWarning);
-          FOperationSuccess := False;
-        end
-        else
-        begin
-          HandleLog('=== BZIP2 decompression completed successfully ===', llInfo);
-          FOperationSuccess := True;
-        end;
-      finally
-        try
-          bzip2Stream.Free;
-        except
-          // Ignore errors when closing stream during cancel
-        end;
-      end;
-    finally
-      try
-        fileStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
-    end;
-  except
-    on E: Exception do
-    begin
-      HandleLog('' + E.Message, llError);
-      FOperationSuccess := False;
-    end;
-  end;
-  
-  FinalizeArchiveOperation(devicePath);
-end;
-
-procedure TMainForm.HandleTarGzWrite(const inFile, devicePath: string; blockSize: Int64);
-var
-  fileStream: TFileStream;
-  gzipStream: TGZipInputStream;
   tarStream: TTarInputStream;
-  diskSize, deviceSize, count: Int64;
-begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
-                mtWarning, [mbYes, mbNo], 0) <> mrYes then
-  begin
-    HandleLog('Archive write cancelled by user', llWarning);
-    Exit;
-  end;
-  
-  HandleLog('Using streaming tar.gz decompression...', llInfo);
-  FStartTime := Now;
-  FLastProgress := 0;
-  FLastUpdateTime := Now;
-  
-  TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
-  FCancelRequested := False;
-  FOperationInProgress := True;
-  UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
-  PrepareVolumeForWrite(devicePath);
-
-  try
-    if not EnsureNetworkShareAccess(inFile) then
-    begin
-      HandleLog('Network folder access error: ' + inFile, llError);
-      FOperationSuccess := False;
-      Exit;
-    end;
-    fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
-    try
-      gzipStream := TGZipInputStream.Create(fileStream);
-      try
-        tarStream := TTarInputStream.Create(gzipStream);
-        try
-          // Get actual size from TAR header
-          diskSize := tarStream.FileSize;
-          HandleLog('TAR file size: ' + BytesToHuman(diskSize), llInfo);
-          
-          deviceSize := GetPhysicalDiskSize(devicePath);
-          if (deviceSize > 0) and (diskSize > deviceSize) then
-          begin
-            diskSize := deviceSize;
-            HandleLog('Using device size instead: ' + BytesToHuman(diskSize), llInfo);
-          end;
-          
-          FTotalBytes := diskSize;
-          if diskSize > 0 then
-          begin
-            count := diskSize div blockSize;
-            if (diskSize mod blockSize) <> 0 then
-              Inc(count);
-            EditCount.Text := IntToStr(count);
-            HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks', llDebug);
-          end;
-          if not StreamingCopyToDevice(tarStream, devicePath, blockSize, diskSize) then
-          begin
-            HandleLog('Streaming copy failed', llError);
-            FOperationSuccess := False;
-          end
-          else if FCancelRequested then
-          begin
-            HandleLog('=== tar.gz decompression cancelled ===', llWarning);
-            FOperationSuccess := False;
-          end
-          else
-          begin
-            HandleLog('=== tar.gz decompression completed successfully ===', llInfo);
-            FOperationSuccess := True;
-          end;
-        finally
-          try
-            tarStream.Free;
-          except
-            // Ignore errors when closing stream during cancel
-          end;
-        end;
-      finally
-        try
-          gzipStream.Free;
-        except
-          // Ignore errors when closing stream during cancel
-        end;
-      end;
-    finally
-      try
-        fileStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
-    end;
-  except
-    on E: Exception do
-    begin
-      HandleLog('' + E.Message, llError);
-      FOperationSuccess := False;
-    end;
-  end;
-  
-  FinalizeArchiveOperation(devicePath);
-end;
-
-procedure TMainForm.HandleTarXzWrite(const inFile, devicePath: string; blockSize: Int64);
-var
-  fileStream: TFileStream;
-  xzStream: TXZInputStream;
-  tarStream: TTarInputStream;
-  diskSize, deviceSize, count: Int64;
-begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
-                mtWarning, [mbYes, mbNo], 0) <> mrYes then
-  begin
-    HandleLog('Archive write cancelled by user', llWarning);
-    Exit;
-  end;
-  
-  HandleLog('Using streaming tar.xz decompression...', llInfo);
-  FStartTime := Now;
-  FLastProgress := 0;
-  FLastUpdateTime := Now;
-  
-  TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
-  FCancelRequested := False;
-  FOperationInProgress := True;
-  UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
-  PrepareVolumeForWrite(devicePath);
-
-  try
-    if not EnsureNetworkShareAccess(inFile) then
-    begin
-      HandleLog('Network folder access error: ' + inFile, llError);
-      FOperationSuccess := False;
-      Exit;
-    end;
-    fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
-    try
-      xzStream := TXZInputStream.Create(fileStream);
-      try
-        tarStream := TTarInputStream.Create(xzStream);
-        try
-          // Get actual size from TAR header
-          diskSize := tarStream.FileSize;
-          HandleLog('TAR file size: ' + BytesToHuman(diskSize), llInfo);
-          
-          deviceSize := GetPhysicalDiskSize(devicePath);
-          if (deviceSize > 0) and (diskSize > deviceSize) then
-          begin
-            diskSize := deviceSize;
-            HandleLog('Using device size instead: ' + BytesToHuman(diskSize), llInfo);
-          end;
-          
-          FTotalBytes := diskSize;
-          if diskSize > 0 then
-          begin
-            count := diskSize div blockSize;
-            if (diskSize mod blockSize) <> 0 then
-              Inc(count);
-            EditCount.Text := IntToStr(count);
-            HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks', llDebug);
-          end;
-          if not StreamingCopyToDevice(tarStream, devicePath, blockSize, diskSize) then
-          begin
-            HandleLog('Streaming copy failed', llError);
-            FOperationSuccess := False;
-          end
-          else if FCancelRequested then
-          begin
-            HandleLog('=== tar.xz decompression cancelled ===', llWarning);
-            FOperationSuccess := False;
-          end
-          else
-          begin
-            HandleLog('=== tar.xz decompression completed successfully ===', llInfo);
-            FOperationSuccess := True;
-          end;
-        finally
-          try
-            tarStream.Free;
-          except
-            // Ignore errors when closing stream during cancel
-          end;
-        end;
-      finally
-        try
-          xzStream.Free;
-        except
-          // Ignore errors when closing stream during cancel
-        end;
-      end;
-    finally
-      try
-        fileStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
-    end;
-  except
-    on E: Exception do
-    begin
-      HandleLog('' + E.Message, llError);
-      FOperationSuccess := False;
-    end;
-  end;
-  
-  FinalizeArchiveOperation(devicePath);
-end;
-
-procedure TMainForm.Handle7ZipWrite(const inFile, devicePath: string; blockSize: Int64);
-var
   sevenZipStream: TSevenZipInputStream;
   diskSize, deviceSize, count: Int64;
 begin
-  // Show confirmation dialog for archive write
-  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text), 
+  if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text),
                 mtWarning, [mbYes, mbNo], 0) <> mrYes then
   begin
     HandleLog('Archive write cancelled by user', llWarning);
     Exit;
   end;
-  
-  HandleLog('Using 7z decompression...', llInfo);
+
+  HandleLog('Using streaming ' + FormatName[Format] + ' decompression...', llInfo);
   FStartTime := Now;
   FLastProgress := 0;
   FLastUpdateTime := Now;
-  
+
   TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
   FCancelRequested := False;
   FOperationInProgress := True;
   UpdateButtonCaption;
-  
-  // Prepare volume for write (lock and dismount)
+
   PrepareVolumeForWrite(devicePath);
+
+  fileStream := nil;
+  midStream := nil;
+  decompStream := nil;
+  diskSize := 0;
 
   try
     if not EnsureNetworkShareAccess(inFile) then
@@ -3932,61 +3221,120 @@ begin
       FOperationSuccess := False;
       Exit;
     end;
-    sevenZipStream := TSevenZipInputStream.Create(inFile);
-    try
-      // Get actual size
-      diskSize := sevenZipStream.Size;
-      HandleLog('7z file size: ' + BytesToHuman(diskSize), llInfo);
-      
+
+    case Format of
+      awfZip:
+        begin
+          fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
+          zipStream := TZipInputStream.Create(fileStream);
+          decompStream := zipStream;
+          diskSize := zipStream.UncompressedSize;
+          if diskSize > 0 then
+            HandleLog('Uncompressed size: ' + TFileOperations.BytesToHuman(diskSize), llInfo);
+        end;
+      awfGZip:
+        begin
+          fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
+          gzipStream := TGZipInputStream.Create(fileStream);
+          decompStream := gzipStream;
+          diskSize := fileStream.Size * 3;
+          HandleLog('Estimated uncompressed size (GZIP): ' + TFileOperations.BytesToHuman(diskSize) + ' (based on 3:1 ratio)', llInfo);
+        end;
+      awfXZ:
+        begin
+          fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
+          xzStream := TXZInputStream.Create(fileStream);
+          decompStream := xzStream;
+          diskSize := fileStream.Size * 4;
+          HandleLog('Estimated uncompressed size (XZ): ' + TFileOperations.BytesToHuman(diskSize) + ' (based on 4:1 ratio)', llInfo);
+        end;
+      awfBZip2:
+        begin
+          fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
+          bzip2Stream := TBZip2InputStream.Create(fileStream);
+          decompStream := bzip2Stream;
+          diskSize := fileStream.Size * 3;
+          HandleLog('Estimated uncompressed size (BZIP2): ' + TFileOperations.BytesToHuman(diskSize) + ' (based on 3:1 ratio)', llInfo);
+        end;
+      awfTarGz:
+        begin
+          fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
+          gzipStream := TGZipInputStream.Create(fileStream);
+          midStream := gzipStream;
+          tarStream := TTarInputStream.Create(gzipStream);
+          decompStream := tarStream;
+          diskSize := tarStream.FileSize;
+          HandleLog('TAR file size: ' + TFileOperations.BytesToHuman(diskSize), llInfo);
+        end;
+      awfTarXz:
+        begin
+          fileStream := TFileStream.Create(inFile, fmOpenRead or fmShareDenyWrite);
+          xzStream := TXZInputStream.Create(fileStream);
+          midStream := xzStream;
+          tarStream := TTarInputStream.Create(xzStream);
+          decompStream := tarStream;
+          diskSize := tarStream.FileSize;
+          HandleLog('TAR file size: ' + TFileOperations.BytesToHuman(diskSize), llInfo);
+        end;
+      awf7Zip:
+        begin
+          sevenZipStream := TSevenZipInputStream.Create(inFile);
+          decompStream := sevenZipStream;
+          diskSize := sevenZipStream.Size;
+          HandleLog('7z file size: ' + TFileOperations.BytesToHuman(diskSize), llInfo);
+        end;
+    end;
+
+    // Clamp estimated/approximate sizes to device capacity (ZIP is exact, no clamp needed)
+    if Format <> awfZip then
+    begin
       deviceSize := GetPhysicalDiskSize(devicePath);
       if (deviceSize > 0) and (diskSize > deviceSize) then
       begin
         diskSize := deviceSize;
-        HandleLog('Using device size instead: ' + BytesToHuman(diskSize), llInfo);
+        HandleLog('Using device size instead: ' + TFileOperations.BytesToHuman(diskSize), llInfo);
       end;
-      
-      FTotalBytes := diskSize;
-      if diskSize > 0 then
-      begin
-        count := diskSize div blockSize;
-        if (diskSize mod blockSize) <> 0 then
-          Inc(count);
-        EditCount.Text := IntToStr(count);
-        HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks', llDebug);
-      end;
-      if not StreamingCopyToDevice(sevenZipStream, devicePath, blockSize, diskSize) then
-      begin
-        HandleLog('Streaming copy failed', llError);
-        FOperationSuccess := False;
-      end
-      else if FCancelRequested then
-      begin
-        HandleLog('=== 7z decompression cancelled ===', llWarning);
-        FOperationSuccess := False;
-      end
-      else
-      begin
-        HandleLog('=== 7z decompression completed successfully ===', llInfo);
-        FOperationSuccess := True;
-      end;
-    finally
-      try
-        sevenZipStream.Free;
-      except
-        // Ignore errors when closing stream during cancel
-      end;
+    end;
+
+    FTotalBytes := diskSize;
+    if diskSize > 0 then
+    begin
+      count := diskSize div blockSize;
+      if (diskSize mod blockSize) <> 0 then
+        Inc(count);
+      EditCount.Text := IntToStr(count);
+      HandleLog('Auto-calculated block count: ' + IntToStr(count) + ' blocks', llDebug);
+    end;
+
+    if not StreamingCopyToDevice(decompStream, devicePath, blockSize, diskSize) then
+    begin
+      HandleLog('Streaming copy failed', llError);
+      FOperationSuccess := False;
+    end
+    else if FCancelRequested then
+    begin
+      HandleLog('=== ' + FormatName[Format] + ' decompression cancelled ===', llWarning);
+      FOperationSuccess := False;
+    end
+    else
+    begin
+      HandleLog('=== ' + FormatName[Format] + ' decompression completed successfully ===', llInfo);
+      FOperationSuccess := True;
     end;
   except
     on E: Exception do
     begin
-      HandleLog('' + E.Message, llError);
+      HandleLog(E.Message, llError);
       FOperationSuccess := False;
     end;
   end;
-  
+
+  try decompStream.Free; except end;
+  try midStream.Free; except end;
+  try fileStream.Free; except end;
+
   FinalizeArchiveOperation(devicePath);
 end;
-
 procedure TMainForm.HandleZipRead(const devicePath, outFile: string; blockSize, diskSize: Int64);
 var
   fileStream: TFileStream;
@@ -4282,7 +3630,7 @@ begin
   if isWriteMode and (inFile <> '') and FileExists(inFile) and not IsGZipFile(inFile) and not IsZipFile(inFile) then
   begin
     fileSize := GetFileSize64(inFile);
-    HandleLog('File size: ' + BytesToHuman(fileSize) + ' (' + IntToStr(fileSize) + ' bytes)', llInfo);
+    HandleLog('File size: ' + TFileOperations.BytesToHuman(fileSize) + ' (' + IntToStr(fileSize) + ' bytes)', llInfo);
     if fileSize > 0 then
     begin
       count := fileSize div blockSize;
@@ -4300,7 +3648,7 @@ begin
   HandleLog('Block size: ' + IntToStr(blockSize) + ' bytes', llDebug);
   HandleLog('Block count: ' + IntToStr(count), llDebug);
   if count > 0 then
-    HandleLog('Total data size: ' + BytesToHuman(count * blockSize), llDebug);
+    HandleLog('Total data size: ' + TFileOperations.BytesToHuman(count * blockSize), llDebug);
   HandleLog('Seek: ' + IntToStr(seek) + ' blocks', llDebug);
   HandleLog('Skip: ' + IntToStr(skip) + ' blocks', llDebug);
   HandleLog('Check size: ' + BoolToStr(stopType, True), llDebug);
@@ -4338,7 +3686,7 @@ begin
   if count > 0 then
   begin
     FTotalBytes := count * blockSize;
-    HandleLog('FTotalBytes set to: ' + BytesToHuman(FTotalBytes) + ' (' + IntToStr(FTotalBytes) + ' bytes) = ' + IntToStr(count) + ' blocks * ' + IntToStr(blockSize) + ' bytes', llInfo);
+    HandleLog('FTotalBytes set to: ' + TFileOperations.BytesToHuman(FTotalBytes) + ' (' + IntToStr(FTotalBytes) + ' bytes) = ' + IntToStr(count) + ' blocks * ' + IntToStr(blockSize) + ' bytes', llInfo);
   end
   else
   begin
@@ -4352,8 +3700,33 @@ begin
 
   ProgressBar.Progress := 0;
 
-  // Create thread (it will auto-start via Resume in constructor)
+  {$IFDEF IMAGEWRITER_PRO}
+  // When writing to a physical device and service is connected, hand off to a
+  // background thread so the UI stays responsive during the IPC-based write.
+  if isWriteMode and
+     (Copy(outFile, 1, 4) = '\\?\') and
+     Assigned(GServiceWriteClient) and GServiceWriteClient.Connected then
+  begin
+    if not EnsureNetworkShareAccess(inFile) then
+    begin
+      HandleLog('Network folder access error: ' + inFile, llError);
+      Exit;
+    end;
+    FCancelRequested := False;
+    FOperationInProgress := True;
+    UpdateButtonCaption;
+    FThread := TServiceWriteThread.Create(Self, inFile, outFile, blockSize, count);
+    FThread.Start;
+    Exit;
+  end;
+  {$ENDIF}
+
+  // Create thread and start it (Start is no longer called inside the constructor
+  // to avoid double-start via AfterConstruction).
+  FCancelRequested := False;
+  FOperationInProgress := True;
   FThread := TDDThread.Create(Self, inFile, outFile, blockSize, count, skip, seek, noTrunc, stopType);
+  FThread.Start;
   
   // Update button caption after FThread is assigned
   UpdateButtonCaption;
@@ -4401,10 +3774,10 @@ begin
   if (deviceSize > 0) and (fileSize > 0) and (fileSize > deviceSize) then
   begin
     HandleLog('Image file is larger than target device', llWarning);
-    HandleLog('File: ' + BytesToHuman(fileSize) + ', Device: ' + BytesToHuman(deviceSize), llWarning);
+    HandleLog('File: ' + TFileOperations.BytesToHuman(fileSize) + ', Device: ' + TFileOperations.BytesToHuman(deviceSize), llWarning);
     
-    if MessageDlg('Warning: Image size (' + BytesToHuman(fileSize) + ') exceeds device size (' + 
-                  BytesToHuman(deviceSize) + '). The image will be truncated. Continue?',
+    if MessageDlg('Warning: Image size (' + TFileOperations.BytesToHuman(fileSize) + ') exceeds device size (' + 
+                  TFileOperations.BytesToHuman(deviceSize) + '). The image will be truncated. Continue?',
                   mtWarning, [mbYes, mbNo], 0) <> mrYes then
     begin
       HandleLog('Operation cancelled by user', llWarning);
@@ -4474,13 +3847,33 @@ begin
   HandleLog('FUseElevation = ' + BoolToStr(FUseElevation, True), llDebug);
   HandleLog('IsProcessElevated = ' + BoolToStr(IsProcessElevated, True), llDebug);
   
-  // If elevation is needed and we don't have admin rights, launch worker process
+  // If elevation is needed and we don't have admin rights
   if FUseElevation and not IsProcessElevated then
   begin
+    {$IFDEF IMAGEWRITER_PRO}
+    // Pro version: try to connect to Windows Service first (no UAC required)
+    if ConnectToService then
+    begin
+      HandleLog('Connected to ImageWriter Pro Service', llInfo);
+      // Service will handle privileged operations via IPC
+      // Continue execution - StreamingCopyToDevice will use service
+    end
+    else
+    begin
+      // Service not available - show error and abort
+      HandleLog('ImageWriter Pro Service is not available.', llError);
+      HandleLog('Please ensure the service is installed and running:', llError);
+      HandleLog('  Run "ImageWriterPro.exe --install" as Administrator (one-time setup)', llError);
+      HandleLog('  Then restart ImageWriterPro.exe', llError);
+      Exit;
+    end;
+    {$ELSE}
+    // Classic version: use elevated worker process (UAC prompt)
     if LaunchElevatedWorker(isWriteMode, devicePath) then
       Exit
     else
       Exit; // Failed to launch worker
+    {$ENDIF}
   end;
 
   if isWriteMode then
@@ -4501,7 +3894,7 @@ begin
     end;
     
     // Block size is already calculated in ComboDeviceChange
-    blockSize := ParseSize(EditBS.Text, 512);
+    blockSize := TFileOperations.ParseSize(EditBS.Text, 512);
     if blockSize <= 0 then
     begin
       HandleLog('Invalid block size: ' + EditBS.Text, llError);
@@ -4531,7 +3924,7 @@ begin
     try
       fileSize := GetFileSize64(inFile);
       if fileSize > 0 then
-        HandleLog('File size: ' + BytesToHuman(fileSize) + ' (' + IntToStr(fileSize) + ' bytes)', llInfo);
+        HandleLog('File size: ' + TFileOperations.BytesToHuman(fileSize) + ' (' + IntToStr(fileSize) + ' bytes)', llInfo);
         
       // Auto-calculate count based on file size
       if (Trim(EditCount.Text) = '') and (blockSize > 0) then
@@ -4555,41 +3948,13 @@ begin
     
     // Handle archive formats
     case archiveType of
-      atZip:
-        begin
-          HandleZipWrite(inFile, devicePath, blockSize);
-          Exit;
-        end;
-      atGZip:
-        begin
-          HandleGZipWrite(inFile, devicePath, blockSize);
-          Exit;
-        end;
-      atXZ:
-        begin
-          HandleXZWrite(inFile, devicePath, blockSize);
-          Exit;
-        end;
-      atBZip2:
-        begin
-          HandleBZip2Write(inFile, devicePath, blockSize);
-          Exit;
-        end;
-      atTarGz:
-        begin
-          HandleTarGzWrite(inFile, devicePath, blockSize);
-          Exit;
-        end;
-      atTarXz:
-        begin
-          HandleTarXzWrite(inFile, devicePath, blockSize);
-          Exit;
-        end;
-      at7Zip:
-        begin
-          Handle7ZipWrite(inFile, devicePath, blockSize);
-          Exit;
-        end;
+      atZip:   begin HandleArchiveWrite(inFile, devicePath, blockSize, awfZip);   Exit; end;
+      atGZip:  begin HandleArchiveWrite(inFile, devicePath, blockSize, awfGZip);  Exit; end;
+      atXZ:    begin HandleArchiveWrite(inFile, devicePath, blockSize, awfXZ);    Exit; end;
+      atBZip2: begin HandleArchiveWrite(inFile, devicePath, blockSize, awfBZip2); Exit; end;
+      atTarGz: begin HandleArchiveWrite(inFile, devicePath, blockSize, awfTarGz); Exit; end;
+      atTarXz: begin HandleArchiveWrite(inFile, devicePath, blockSize, awfTarXz); Exit; end;
+      at7Zip:  begin HandleArchiveWrite(inFile, devicePath, blockSize, awf7Zip);  Exit; end;
     end;
   end
   else
@@ -4620,7 +3985,7 @@ begin
     HandleLog('Target file: ' + outFile, llInfo);
     
     // Block size is already calculated in ComboDeviceChange
-    blockSize := ParseSize(EditBS.Text, 512);
+    blockSize := TFileOperations.ParseSize(EditBS.Text, 512);
     if blockSize <= 0 then
     begin
       HandleLog('Invalid block size: ' + EditBS.Text, llError);
@@ -4944,13 +4309,19 @@ var
 begin
   Result := False;
 
-  // Special case: empty stream
+  // If service client is available, use service for write (no UAC required)
+  if Assigned(GServiceWriteClient) and GServiceWriteClient.Connected then
+  begin
+    if Assigned(AppMainForm) then
+      AppMainForm.HandleLog('Using ImageWriter Pro Service for write operation', llInfo);
+    Result := GServiceWriteClient.WriteToDevice(OutFileName, InStream, BlockSize);
+    Exit;
+  end;
+
   if TotalSize = 0 then
   begin
     if Assigned(AppMainForm) then
-      AppMainForm.HandleLog('Empty stream (0 bytes), nothing to write', llInfo);
-    Result := True;
-    Exit;
+      AppMainForm.HandleLog('TotalSize=0: unknown archive size, reading stream until EOF', llInfo);
   end;
 
   if Assigned(AppMainForm) then
@@ -4968,13 +4339,13 @@ begin
   begin
     AppMainForm.HandleLog('Device opened successfully', llDebug);
     AppMainForm.HandleLog('Block size: ' + IntToStr(BlockSize) + ' bytes', llDebug);
-    AppMainForm.HandleLog('Total size to write: ' + AppMainForm.BytesToHuman(TotalSize), llDebug);
+    AppMainForm.HandleLog('Total size to write: ' + TFileOperations.BytesToHuman(TotalSize), llDebug);
   end;
 
   GetMem(Buffer, BlockSize);
   try
     TotalProcessed := 0;
-    while TotalProcessed < TotalSize do
+    while (TotalSize = 0) or (TotalProcessed < TotalSize) do
     begin
       // Process UI messages first to handle cancel requests
       Application.ProcessMessages;
@@ -5007,7 +4378,7 @@ begin
         if Assigned(AppMainForm) then
         begin
           AppMainForm.HandleLog('WriteFile failed. Error code: ' + IntToStr(LastError), llError);
-          AppMainForm.HandleLog('Total written before error: ' + AppMainForm.BytesToHuman(TotalProcessed), llInfo);
+          AppMainForm.HandleLog('Total written before error: ' + TFileOperations.BytesToHuman(TotalProcessed), llInfo);
         end;
         Break;
       end;
@@ -5031,8 +4402,8 @@ begin
     end;
 
     if Assigned(AppMainForm) then
-      AppMainForm.HandleLog('Total bytes written: ' + AppMainForm.BytesToHuman(TotalProcessed), llInfo);
-    Result := (TotalProcessed > 0);
+      AppMainForm.HandleLog('Total bytes written: ' + TFileOperations.BytesToHuman(TotalProcessed), llInfo);
+    Result := (TotalProcessed > 0) and ((TotalSize = 0) or (TotalProcessed >= TotalSize));
   finally
     FreeMem(Buffer);
     if OutHandle <> INVALID_HANDLE_VALUE then
@@ -5060,6 +4431,17 @@ var
 begin
   Result := False;
 
+  // If service client is available, route through service (avoids ACCESS_DENIED in GUI)
+  {$IFDEF IMAGEWRITER_PRO}
+  if Assigned(GServiceWriteClient) and GServiceWriteClient.Connected then
+  begin
+    if Assigned(AppMainForm) then
+      AppMainForm.HandleLog('Using ImageWriter Pro Service for read operation', llDebug);
+    Result := GServiceWriteClient.ReadFromDevice(InFileName, OutStream, BlockSize, TotalSize);
+    Exit;
+  end;
+  {$ENDIF}
+
   if Assigned(AppMainForm) then
     AppMainForm.HandleLog('Opening device for reading: ' + InFileName, llDebug);
   InHandle := CreateFile(PChar(InFileName), GENERIC_READ, FILE_SHARE_READ, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
@@ -5075,7 +4457,7 @@ begin
   begin
     AppMainForm.HandleLog('Device opened successfully', llDebug);
     AppMainForm.HandleLog('Block size: ' + IntToStr(BlockSize) + ' bytes', llDebug);
-    AppMainForm.HandleLog('Total size to read: ' + AppMainForm.BytesToHuman(TotalSize), llDebug);
+    AppMainForm.HandleLog('Total size to read: ' + TFileOperations.BytesToHuman(TotalSize), llDebug);
   end;
 
   GetMem(Buffer, BlockSize);
@@ -5099,7 +4481,7 @@ begin
         if Assigned(AppMainForm) then
         begin
           AppMainForm.HandleLog('ReadFile failed. Error code: ' + IntToStr(LastError), llError);
-          AppMainForm.HandleLog('Total read before error: ' + AppMainForm.BytesToHuman(TotalProcessed), llInfo);
+          AppMainForm.HandleLog('Total read before error: ' + TFileOperations.BytesToHuman(TotalProcessed), llInfo);
         end;
         Break;
       end;
@@ -5132,7 +4514,7 @@ begin
     end;
 
     if Assigned(AppMainForm) then
-      AppMainForm.HandleLog('Total bytes read: ' + AppMainForm.BytesToHuman(TotalProcessed), llInfo);
+      AppMainForm.HandleLog('Total bytes read: ' + TFileOperations.BytesToHuman(TotalProcessed), llInfo);
     Result := (TotalProcessed > 0);
   finally
     FreeMem(Buffer);
@@ -5146,39 +4528,25 @@ end;
 
 procedure TMainForm.MenuItemSelectAllClick(Sender: TObject);
 begin
-  MemoLog.SelectAll;
+  HtmlLog.SelectAll;
 end;
 
 procedure TMainForm.MenuItemCopyClick(Sender: TObject);
 begin
-  if MemoLog.SelLength > 0 then
-    MemoLog.CopyToClipboard
-  else
-  begin
-    MemoLog.SelectAll;
-    MemoLog.CopyToClipboard;
-    MemoLog.SelLength := 0; // Deselect
-  end;
+  HtmlLog.CopyToClipboard;
 end;
 
 procedure TMainForm.MenuItemSaveAsClick(Sender: TObject);
-var
-  FileStream: TFileStream;
-  LogText: string;
 begin
   SaveDialogLog.FileName := 'ImageWriter_Log_' + FormatDateTime('yyyymmdd_hhnnss', Now) + '.txt';
   if SaveDialogLog.Execute then
   begin
     try
-      LogText := MemoLog.Text;
-      FileStream := TFileStream.Create(SaveDialogLog.FileName, fmCreate);
-      try
-        if Length(LogText) > 0 then
-          FileStream.WriteBuffer(LogText[1], Length(LogText));
-        HandleLog('Log saved to: ' + SaveDialogLog.FileName, llInfo);
-      finally
-        FileStream.Free;
-      end;
+      if (FLogFileName <> '') and FileExists(FLogFileName) then
+        CopyFile(PChar(FLogFileName), PChar(SaveDialogLog.FileName), False)
+      else if Assigned(FLogHTML) then
+        FLogHTML.SaveToFile(SaveDialogLog.FileName, TEncoding.UTF8);
+      HandleLog('Log saved to: ' + SaveDialogLog.FileName, llInfo);
     except
       on E: Exception do
         HandleLog('Error saving log: ' + E.Message, llError);
@@ -5186,6 +4554,7 @@ begin
   end;
 end;
 
+{$IFNDEF IMAGEWRITER_PRO}
 { TWorkerIPCThread }
 
 constructor TWorkerIPCThread.Create(Owner: TMainForm; const PipeName: string; WorkerProcess: THandle; IsWriteMode: Boolean; const FilePath: string; BlockSize: Integer);
@@ -5203,7 +4572,7 @@ begin
   FBlockSize := BlockSize;
 
   FPipe := TIPCPipeClient.Create(PipeName);
-  Resume;
+  // Do NOT call Start here — see TDDThread.Create for explanation.
 end;
 
 destructor TWorkerIPCThread.Destroy;
@@ -5709,226 +5078,101 @@ begin
 
   Synchronize(DoCompleted);
 end;
+{$ENDIF} // IMAGEWRITER_PRO
 
-// Send command to persistent worker and get response
+// Send command to persistent worker or service
 function TMainForm.SendWorkerCommand(const Command: string): string;
-const
-  RESPONSE_TIMEOUT = 10000; // 10 seconds
 {$IFDEF IMAGEWRITER_PRO}
 var
-  TimeoutStart: Cardinal;
-  MsgType: TIPCMessageType;
   Response: string;
 {$ENDIF}
 begin
   Result := '';
   
   {$IFDEF IMAGEWRITER_PRO}
-  if not Assigned(FWorkerPipe) or not FWorkerPipe.Connected then
+  // Try service first (preferred, no UAC)
+  if Assigned(FServiceClient) and FServiceClient.Connected then
   begin
-    HandleLog('Worker not connected', llError);
-    Exit;
-  end;
-  
-  // Send command
-  if not FWorkerPipe.SendMessage(ipcCommand, Command) then
-  begin
-    HandleLog('Failed to send command to worker', llError);
-    Exit;
-  end;
-  
-  // Wait for response
-  TimeoutStart := GetTickCount;
-  while True do
-  begin
-    if FWorkerPipe.ReceiveMessage(MsgType, Response, 100) then
+    if FServiceClient.SendCommand(Command, Response) then
     begin
-      case MsgType of
-        ipcResponse:
-          begin
-            Result := Response;
-            Break;
-          end;
-        ipcLog:
-          HandleLog(Response, llDebug);
-        ipcError:
-          begin
-            HandleLog('Worker error: ' + Response, llError);
-            Result := 'ERROR: ' + Response;
-            Break;
-          end;
-      end;
+      Result := Response;
+      Exit;
     end;
-
-    if GetTickCount - TimeoutStart > RESPONSE_TIMEOUT then
-    begin
-      HandleLog('Worker response timeout', llError);
-      Break;
-    end;
-
-    Application.ProcessMessages;
   end;
+  HandleLog('Service not connected, command failed: ' + Command, llError);
   {$ENDIF}
 end;
 
-// Start persistent worker process
-procedure TMainForm.StartPersistentWorker;
+// Connect to Windows Service (no UAC required)
+function TMainForm.ConnectToService: Boolean;
 {$IFDEF IMAGEWRITER_PRO}
-var
-  Params: TWorkerParams;
-  CmdLine: string;
-  ExePath: string;
-  ExitCode: DWORD;
-  Retries: Integer;
-  sei: TShellExecuteInfo;
-{$ENDIF}
 begin
-  {$IFDEF IMAGEWRITER_PRO}
-  if Assigned(FWorkerPipe) then
-    Exit; // Already started
+  Result := False;
 
-  HandleLog('Starting persistent worker...', llDebug);
-  
-  // Generate unique pipe name
-  FWorkerPipeName := 'ImageWriterPro_' + IntToStr(GetCurrentProcessId) + '_' + IntToStr(GetTickCount);
-  
-  // Prepare worker parameters
-  FillChar(Params, SizeOf(Params), 0);
-  Params.PipeName := FWorkerPipeName;
-  Params.Persistent := True;
-  
-  // Build command line
-  CmdLine := BuildWorkerCommandLine(Params);
-  ExePath := ParamStr(0);
-  
-  // Run elevated worker process using ShellExecuteEx
-  HandleLog('Running elevated worker: ' + ExePath + ' ' + CmdLine, llDebug);
-  FillChar(sei, SizeOf(sei), 0);
-  sei.cbSize := SizeOf(sei);
-  sei.Wnd := Handle;
-  sei.fMask := SEE_MASK_FLAG_DDEWAIT or SEE_MASK_FLAG_NO_UI or SEE_MASK_NOCLOSEPROCESS;
-  sei.lpVerb := 'runas';
-  sei.lpFile := PChar(ExePath);
-  sei.lpParameters := PChar(CmdLine);
-  sei.nShow := SW_HIDE;
-
-  if not ShellExecuteEx(@sei) then
+  // Reuse existing live connection to avoid occupying the single pipe instance twice.
+  // ConnectToService is called both at form creation (early check) and at operation
+  // start. Without this guard, the second call creates a new TServiceClient and tries
+  // to open the pipe that the first call already holds, getting ERROR_PIPE_BUSY.
+  if Assigned(FServiceClient) and FServiceClient.Connected then
   begin
-    HandleLog('Failed to launch worker process: ' + SysErrorMessage(GetLastError), llError);
-    MessageBox(Handle, 'Failed to start elevated worker process.' + #13#10 + 'Administrator privileges are required.', 'Error', MB_OK or MB_ICONERROR);
-    Exit;
-  end;
-
-  if sei.hProcess = 0 then
-  begin
-    HandleLog('Worker process handle is invalid', llError);
-    Exit;
-  end;
-
-  FWorkerProcess := sei.hProcess;
-  
-  // Create IPC pipe client
-  FWorkerPipe := TIPCPipeClient.Create(FWorkerPipeName);
-  
-  // Wait for worker to start and connect
-  HandleLog('Waiting for worker connection...', llDebug);
-  Retries := 0;
-  while Retries < 50 do
-  begin
-    if FWorkerPipe.Connect(500) then
+    if FServiceClient.Ping then
     begin
-      HandleLog('Worker connected successfully', llDebug);
-      
-      // Test connection with ping
-      if SendWorkerCommand('PING') = 'PONG' then
-      begin
-        HandleLog('Worker is ready', llInfo);
-        Exit;
-      end;
+      GServiceWriteClient := FServiceClient;
+      Result := True;
+      Exit;
     end;
-    
-    // Check if worker process crashed
-    if GetExitCodeProcess(FWorkerProcess, ExitCode) then
+    // Connection is stale - drop it and reconnect below
+    DisconnectFromService;
+  end;
+
+  // Step 1: Try to start the service if it's installed but not running
+  HandleLog('Checking ImageWriter Pro Service...', llDebug);
+  TServiceClient.StartServiceIfInstalled;
+
+  // Step 2: Try to connect via Named Pipe (works both with SCM-registered service
+  // and with /debug mode where service runs directly without SCM registration)
+  HandleLog('Connecting to ImageWriter Pro Service...', llDebug);
+  FServiceClient := TServiceClient.Create;
+  try
+    if FServiceClient.Connect then
     begin
-      if ExitCode <> STILL_ACTIVE then
-      begin
-        HandleLog('Worker process exited with code: ' + IntToStr(ExitCode), llError);
-        FreeAndNil(FWorkerPipe);
-        FWorkerProcess := 0;
-        Exit;
-      end;
+      HandleLog('Connected to ImageWriter Pro Service', llInfo);
+      // Set global reference for StreamingCopyToDevice to use
+      GServiceWriteClient := FServiceClient;
+      FServiceClient.OnProgress := HandleServiceProgress;
+      Result := True;
+    end
+    else
+    begin
+      HandleLog('Failed to connect to ImageWriter Pro Service (pipe not available)', llError);
+      FreeAndNil(FServiceClient);
     end;
-
-    Inc(Retries);
-    Application.ProcessMessages;
+  except
+    on E: Exception do
+    begin
+      HandleLog('Error connecting to service: ' + E.Message, llError);
+      FreeAndNil(FServiceClient);
+    end;
   end;
-
-  HandleLog('Worker connection timeout', llError);
-  FreeAndNil(FWorkerPipe);
-  if FWorkerProcess <> 0 then
-  begin
-    TerminateProcess(FWorkerProcess, 1);
-    CloseHandle(FWorkerProcess);
-    FWorkerProcess := 0;
-  end;
-  {$ELSE}
-  // Do nothing in base version
-  {$ENDIF}
+{$ELSE}
+begin
+{$ENDIF}
 end;
 
-// Stop persistent worker process
-procedure TMainForm.StopPersistentWorker;
+// Disconnect from service
+procedure TMainForm.DisconnectFromService;
 {$IFDEF IMAGEWRITER_PRO}
-var
-  ExitCode: DWORD;
-  WaitCount: Integer;
-{$ENDIF}
 begin
-  {$IFDEF IMAGEWRITER_PRO}
-  if not Assigned(FWorkerPipe) then
-    Exit;
-
-  HandleLog('Shutting down worker...', llDebug);
-  
-  // Send shutdown command
-  if FWorkerPipe.Connected then
+  if Assigned(FServiceClient) then
   begin
-    FWorkerPipe.SendMessage(ipcShutdown, '');
-    
-    // Wait for worker to exit gracefully
-    WaitCount := 0;
-    while WaitCount < 30 do
-    begin
-      if GetExitCodeProcess(FWorkerProcess, ExitCode) then
-      begin
-        if ExitCode <> STILL_ACTIVE then
-        begin
-          HandleLog('Worker exited gracefully', llDebug);
-          Break;
-        end;
-      end;
-      Sleep(100);
-      Inc(WaitCount);
-    end;
+    FServiceClient.Disconnect;
+    FreeAndNil(FServiceClient);
+    HandleLog('Disconnected from ImageWriter Pro Service', llDebug);
   end;
-  
-  // Force terminate if still running
-  if GetExitCodeProcess(FWorkerProcess, ExitCode) then
-  begin
-    if ExitCode = STILL_ACTIVE then
-    begin
-      HandleLog('Force terminating worker', llDebug);
-      TerminateProcess(FWorkerProcess, 0);
-    end;
-  end;
-
-  CloseHandle(FWorkerProcess);
-  FWorkerProcess := 0;
-
-  FreeAndNil(FWorkerPipe);
-  {$ELSE}
-  // Do nothing in base version
-  {$ENDIF}
+  GServiceWriteClient := nil;
+{$ELSE}
+begin
+{$ENDIF}
 end;
 
 procedure TMainForm.ButtonBenchmarkClick(Sender: TObject);
@@ -5991,25 +5235,30 @@ begin
   
   // Извлечь номер диска из текста
   DiskNumber := ExtractDiskNumberFromCombo(Index);
-  HealthStatus := GetDeviceHealthStatus(DiskNumber);
-  StatusIcon := GetHealthStatusIcon(HealthStatus);
+  HealthStatus := FHealthManager.GetStatus(DiskNumber);
+  StatusIcon := TDeviceHealthManager.StatusIcon(HealthStatus);
   
   // Установить цвет фона
   if odSelected in State then
     Canvas.Brush.Color := clHighlight
   else
-    Canvas.Brush.Color := GetHealthStatusColor(HealthStatus);
+    Canvas.Brush.Color := TDeviceHealthManager.StatusColor(HealthStatus, FDarkMode);
     
   Canvas.FillRect(Rect);
   
   // Нарисовать иконку статуса
   IconWidth := Canvas.TextWidth(StatusIcon + ' ');
-  Canvas.Font.Color := clBlack;
+  if FDarkMode then
+    Canvas.Font.Color := clWhite
+  else
+    Canvas.Font.Color := clBlack;
   Canvas.TextOut(Rect.Left + 2, Rect.Top + 2, StatusIcon);
   
   // Нарисовать текст устройства
   if odSelected in State then
     Canvas.Font.Color := clHighlightText
+  else if FDarkMode then
+    Canvas.Font.Color := clWhite
   else
     Canvas.Font.Color := clBlack;
     

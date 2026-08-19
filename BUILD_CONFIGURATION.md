@@ -1,92 +1,111 @@
-# 🔧 Build Configuration
+# Build Configuration
 
-## 🏗️ Project Compilation
+## Supported toolchain
 
-ImageWriter can be compiled in two ways:
+| Item | Value |
+|---|---|
+| Compiler | Delphi 12 Athens (Embarcadero Studio 23.0) |
+| Target | Win32 |
+| Project format | `.dproj` |
+| Build interface | Delphi IDE |
 
-### 1. Via Command Line (build.bat)
-```batch
-build.bat
-```
-This script automatically compiles both projects:
-- `ImageWriter.exe` - base version
-- `ImageWriterPro.exe` - enhanced version with network share support
+Delphi 12 Community Edition does not provide a supported command-line `dcc32`/MSBuild workflow. This repository does not contain `build.bat`; build from the IDE with **Project → Build**.
 
-### 2. Via Delphi 7 IDE
+## Required checkout setup
 
-Open `ImageWriter.dpr` or `ImageWriterPro.dpr` in Delphi 7 IDE.
+HtmlViewer is a Git submodule used by `MainForm.pas`:
 
-**Important:** Configuration files are required for IDE compilation, which are already created in the project root:
-
-**Project Settings (.dof files):**
-- `ImageWriter.dof` - settings for ImageWriter.dpr (used by IDE)
-- `ImageWriterPro.dof` - settings for ImageWriterPro.dpr (used by IDE)
-
-**Command-Line Parameters (.cfg files):**
-- `ImageWriter.cfg` - configuration for compilation via DCC32
-- `ImageWriterPro.cfg` - configuration for compilation via DCC32
-
-These files contain:
-- Module search paths (`-U`, `-O`, `-I`, `-R`)
-- Compiler definitions (`-dZLIB_USE_DLL`, `-dIMAGEWRITER_PRO`)
-- Compiler parameters (optimization, debugging, etc.)
-
-### 📂 Path Structure
-
-`.cfg` files are configured with the following module search paths:
-```
-src
-src\studio
-src\studio\md5
-src\studio\sha256
-src\studio\random
+```cmd
+git submodule update --init --recursive
 ```
 
-### ⚙️ Compiler Definitions
+Before building, verify that `lib\HtmlViewer\source\htmlview.pas` exists.
 
-- `ZLIB_USE_DLL` - use zlib1.dll instead of static linking
-- `IMAGEWRITER_PRO` - activates Pro version features (only in ImageWriterPro.cfg)
+## Projects and build order
 
-## 🔍 Troubleshooting
+| Order | Project | Output | Purpose |
+|---:|---|---|---|
+| 1 | `ImageWriter.dproj` | `ImageWriter.exe` | Standard elevated GUI |
+| 2 | `ImageWriterPro.dproj` | `ImageWriterPro.exe` | Non-elevated Pro GUI and service client |
+| 3 | `ImageWriterSvc.dproj` | `ImageWriterSvc.exe` | LocalSystem disk-operation service |
 
-### ❌ Error "File not found: 'studio_tools.dcu'" in IDE
-1. **Close Delphi 7 IDE if it is open**
-2. Ensure that `ImageWriter.dof` and `ImageWriterPro.dof` files exist in the project root
-3. Reopen the project - IDE will automatically read the .dof file
-4. Check paths in Project → Options → Directories/Conditionals:
-   - Search path should contain: `src;src\studio;src\studio\md5;src\studio\sha256;src\studio\random`
-   - Conditionals should contain: `ZLIB_USE_DLL` (and `IMAGEWRITER_PRO` for Pro version)
+Build all projects for Win32. The Pro installer expects `ImageWriterSvc.exe` next to the source `ImageWriterPro.exe` during the one-time elevated installation.
 
-### ❌ Error "File not found: 'studio_tools.dcu'"
-Ensure that `ImageWriter.cfg` or `ImageWriterPro.cfg` file exists in the project root.
+## Compiler settings
 
-### ❌ DCU files not found
-Check paths in `.cfg` files - they must be relative to the project root.
+All projects use this search path:
 
-### ❌ build.bat doesn't work
-Ensure that the path to DCC32.EXE in build.bat is correct:
-```batch
-SET DCC32="C:\Program Files (x86)\Borland\Delphi7\Bin\DCC32.EXE"
+```text
+src;src\studio;src\studio\md5;src\studio\sha256;src\studio\random;src\managers;lib\HtmlViewer\source
 ```
 
-## 📌 Notes
+Conditional defines:
 
-- **`.dof` files** - used by Delphi 7 IDE to store project settings (paths, definitions, version)
-- **`.cfg` files** - used by DCC32 compiler for command-line compilation
-- `build.bat` passes parameters via command line and also uses `.cfg` files
-- DCU files are created in module directories during compilation
-- **When first opening a project in IDE** - Delphi 7 automatically reads the .dof file and applies settings
-- After changing paths in `build.bat`, you need to update the corresponding `.cfg` and `.dof` files
+| Define | Projects |
+|---|---|
+| `ZLIB_USE_DLL` | Standard, Pro, service |
+| `IMAGEWRITER_PRO` | Pro and service |
 
-## 📁 Configuration File Structure
+DCU output directories are intentionally separate:
 
+| Project | Path |
+|---|---|
+| Standard | `obj\<Config>\Std\` |
+| Pro | `obj\<Config>\Pro\` |
+| Service | `obj\<Config>\` |
+
+Do not merge the Standard and Pro DCU directories: stale units compiled without `IMAGEWRITER_PRO` can silently change Pro behavior.
+
+## Resources and version information
+
+- `resources/resources.rc` and `resources/resources_pro.rc` are the resource sources.
+- `resources/resources.RES` and `resources/resources_pro.RES` are compiled resources included by the two GUI `.dpr` files.
+- `resources/update_rc.bat` regenerates the RC text; a Windows resource compiler is still required to rebuild the `.RES` files.
+- Compression DLL payloads are embedded as `RCDATA` resources.
+- Application version `2.3.0.0` is synchronized in `.dof`, `.dproj`, manifests, RC/RES files, CLI constants, and release documentation.
+
+## Secure Pro service installation
+
+Run once from an elevated context:
+
+```cmd
+ImageWriterPro.exe --install
 ```
-ImageWriter/
-├── ImageWriter.dpr          # Main project
-├── ImageWriter.dof          # IDE settings for ImageWriter
-├── ImageWriter.cfg          # Compiler parameters for ImageWriter
-├── ImageWriterPro.dpr       # Pro project
-├── ImageWriterPro.dof       # IDE settings for ImageWriterPro
-├── ImageWriterPro.cfg       # Compiler parameters for ImageWriterPro
-└── build.bat                # Build script
+
+Installation copies the GUI and service atomically to `%ProgramFiles%\ImageWriter\`, installs compression DLLs under `%ProgramData%\ImageWriter\Libraries\`, applies protected ACLs, registers a quoted service path, and starts `ImageWriterProSvc`. Restart the GUI from `%ProgramFiles%\ImageWriter\ImageWriterPro.exe`; the service rejects clients from other executable paths.
+
+Remove the service with:
+
+```cmd
+ImageWriterPro.exe --uninstall
 ```
+
+There is no automatic legacy-worker fallback in the Pro write path when the service is unavailable; the operation stops and asks for service installation.
+
+## Troubleshooting
+
+### `htmlview.pas` not found
+
+Run `git submodule update --init --recursive` and verify the submodule checkout.
+
+### Pro functionality is missing
+
+Verify `IMAGEWRITER_PRO` in the Pro/service project options, clean the appropriate `obj` directory, and rebuild in the documented order.
+
+### `studio_tools.dcu` not found
+
+Verify that `src\studio` and its hash/RNG subdirectories are in the Delphi search path.
+
+### Service connection fails
+
+Check the installation and service state:
+
+```cmd
+sc query ImageWriterProSvc
+```
+
+The GUI must run from the protected installed path. Re-run `ImageWriterPro.exe --install` as administrator when migrating an older portable service installation.
+
+## Verification status
+
+The public GitHub workflows validate repository structure and source conventions only. They do not compile Delphi projects or execute DUnit. A release must be built and tested on a Windows machine with Delphi 12; record the exact compiler edition and checks performed.

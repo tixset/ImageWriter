@@ -10,7 +10,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.3.0] - 2026-08-19
+
+### 🔒 Security Fixes (2026-08-06)
+- **Service IPC authentication** — hardened the privileged named pipe boundary
+  - Removed `Everyone: GENERIC_ALL` and the low-integrity mandatory label
+  - Limited pipe access to `SYSTEM`, administrators, and authenticated medium-integrity users
+  - Added fail-closed verification of the connected process path via `GetNamedPipeClientProcessId` and `QueryFullProcessImageNameW`
+  - The service accepts commands only from the protected `%ProgramFiles%\ImageWriter\ImageWriterPro.exe`; the short-lived elevated worker accepts only a client running from the same executable path
+- **Server-side disk write policy** — privileged code now independently rejects unsafe targets
+  - Blocks the Windows system disk determined through volume disk extents
+  - Allows writes only when Windows identifies the target as removable media or a USB disk
+  - Rejects malformed volume paths and prevents locking or dismounting the Windows system volume
+  - Uses fail-closed behavior when the system disk or target media type cannot be determined
+- **Bounded IPC framing** — malformed or oversized frames are rejected before allocation or copying
+  - Maximum wire payload is 8 MiB
+  - Message type, non-negative size, upper bound, and UTF-16 byte alignment are validated
+  - Exact byte counts are checked after header and payload writes
+  - `READBLOCK` is restricted to 512 bytes–4 MiB
+- **Protected service installation** — service components are no longer registered from a user-writable portable directory
+  - GUI and service executables are atomically installed under `%ProgramFiles%\ImageWriter\` with a protected DACL
+  - Service binary paths are always quoted; existing installations are migrated with `ChangeServiceConfigW`
+  - Authenticated users retain only the query/start rights required by the GUI, not stop/pause rights
+- **Protected compression DLL loading** — removed elevated DLL loading from user-writable locations
+  - Embedded `zlib1.dll`, `libbz2.dll`, and `liblzma.dll` are atomically installed under `%ProgramData%\ImageWriter\Libraries\` with a protected DACL
+  - Removed fallback loading from `%LOCALAPPDATA%`, the portable executable directory, and its `lib` subdirectory
+  - All compression DLLs are loaded only by absolute protected path
+
+### 📝 Documentation and Resources (2026-08-06)
+- Added source artwork for the application icon (`resources/icon.png` and `resources/icon.psd`) and refreshed executable/resource icons
+- Added `resources/update_rc.bat` for reproducible regeneration of standard and Pro resource scripts
+- Updated the ImageWriter Service Delphi project metadata and explicit unit references
+
+### 🔧 Build, Tests, and Repository Layout (2026-08-05)
+- Converted `lib/HtmlViewer` into a declared Git submodule instead of an embedded repository
+- Standardized source, manifest, and documentation paths and normalized filename casing
+- Corrected the supported compiler name to Delphi 12 Athens
+- Added four previously omitted DUnit modules to `ImageWriterTests.dpr`: archive integration, device manager, hash, and validation tests
+- Renamed the PowerShell integration test entry point to `Test-Integration.ps1` and updated the test runner guidance for Delphi 12
+
+### 🆕 New Features (2026-08-04)
+- **Dark/Light theme support** — automatic VCL Styles theme based on Windows system setting
+  - Detects dark mode via `HKCU\...\Themes\Personalize\AppsUseLightTheme`
+  - Loads `Windows10Dark.vsf` / `Windows10.vsf` from Delphi installation directory (resolved from registry)
+  - Live switching: responds to `WM_SETTINGCHANGE (ImmersiveColorSet)` without restart
+  - `TGauge` progress bar colors inverted in dark mode
+  - `ComboDevice` owner-draw: dark backgrounds and white text; status colors darkened proportionally
+  - HTML log panel CSS switches dark/light stylesheet independently of VCL Styles
+- **DCU output directory separation** — `ImageWriter.dproj` → `obj\Release\Std\`, `ImageWriterPro.dproj` → `obj\Release\Pro\`
+  — prevents stale DCU cache from silently stripping `IMAGEWRITER_PRO` define from Pro builds
+
+### 🐛 Bug Fixes (2026-08-04)
+- **IPC pipe broken-pipe detection** — `TIPCPipeServer.ReceiveMessage` now sets `FConnected := False` when `PeekNamedPipe` or `ReadFile` fails, preventing `ProcessPersistentCommands` infinite loop after client disconnect
+- **IPC Unicode byte count** — `SendMessage` / `ReceiveMessage` in `IPCPipe.pas` now use `Length * SizeOf(Char)` for all byte operations instead of `Length` (char count); fixes garbled (krakozabry) commands between Pro GUI and service on Unicode paths
+- **Health analysis missing in Pro** — removed stray `Exit` in `GetDiskInfoWMI` Pro block; device-info logging wrapped in `{$IFNDEF IMAGEWRITER_PRO}` to avoid duplication; SMART and `AnalyzeDiskHealth` now run in both editions
+- **Partition table read in non-elevated Pro** — `ShowAllPartitions` delegates to the service via `GETPARTITIONS` IPC command in Pro edition (direct physical drive open fails without elevation)
+- **Dismount failure in Pro service** — `DismountVolumeWorker` now uses the already-locked `GWorkerCtx.LockHandle` instead of opening a new handle (Windows 10+ requires `FSCTL_DISMOUNT_VOLUME` on the same handle that holds `FSCTL_LOCK_VOLUME`)
+- **Capacity raw bytes in service** — `GetDiskInfoWMIWorker` now formats disk capacity as human-readable string (e.g., `7.42 GB`) instead of raw byte integer
+
+### ⚙️ Architecture and Runtime Improvements (2026-08-01–03)
+- **Windows service privilege separation** — added the ImageWriter Pro service and routed privileged physical-drive writes through its IPC protocol
+- **Service operation reliability** — added cancellation, asynchronous background writes, persistent per-connection device/volume handles, and stricter device-path validation
+- **Startup responsiveness** — deferred device scanning until the main window is visible, moved scanning to a background thread with a loader overlay, and replaced slow device enumeration paths
+- **Removable-media detection** — restored detection of USB flash media using zero-access volume handles while avoiding long IOCTL stalls on empty card readers
+- **Delphi 12 migration** — updated project sources and Unicode WinAPI usage for Delphi 12 Athens and replaced the log viewer with `THtmlViewer`
+- **Internal refactoring** — unified archive handlers, extracted `DeviceHealthManager`, removed dead APIs/files, and corrected tests and architecture documentation
+
+### ⚠️ Known Issues (audited 2026-08-06)
+- ZIP/GZIP stream ownership is inconsistent in several call sites and can cause a double free during cleanup
+- CLI post-write verification does not yet compare the device with the source image and may report a false success
+- CLI hash output still uses `placeholder_hash`; the `--verify` command also conflicts with the write verification flag
+- The DUnit runner is not currently a reliable quality gate because `IPCIntegrationTests.pas` contains a second unit after the first `end.`
+- The P0 security changes above are included in the 2.3.0 release; negative integration tests on Windows remain recommended
 
 ### 🐛 Critical Bug Fixes (2025-12-25)
 - **Fixed COM reentrancy error** - WMI calls from WM_DEVICECHANGE handler blocked by Windows COM
@@ -247,7 +318,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deleted obsolete documentation (LOGGING_MIGRATION_GUIDE.md, LOGGING_UNIFICATION_PLAN.md)
 - Cleaned up all .dcu compilation artifacts
 
-## [2.0.0] - 2024-xx-xx
+## [2.1.0] - 2025-12-18
 
 ### ➕ Added
 - Dynamic ZLib loading - zlib1.dll is now loaded on-demand only when working with compressed archives
@@ -274,7 +345,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Better recovery from failed device enumeration
 - Network drive mounting issues resolved
 
-## [2.0.0] - 2024-xx-xx
+## [2.0.0] - 2025-12-18
 
 ### ➕ Added
 - GUI interface for disk image writing

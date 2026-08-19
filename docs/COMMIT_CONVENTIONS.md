@@ -155,7 +155,7 @@ feature
 revert: feat(archive): add ZIP support
 
 This reverts commit abc1234.
-Reason: Incompatible with Windows XP.
+Reason: Breaks compatibility with a supported Windows version.
 ```
 
 ### Merge commits
@@ -248,8 +248,8 @@ conventional-changelog -p angular -i CHANGELOG.md -s
 feat: Enhanced logging system with Unicode icons and structured format
 docs: Updated CODING_STYLE_GUIDE.md with logging improvements
 docs: Make CODING_STYLE_GUIDE.md universal for all Delphi projects
-docs: Add Delphi 12 examples alongside Delphi 7
-docs: Add Delphi 7 vs Delphi 12 project structure differences
+docs: Add Delphi 12 build examples
+docs: Document Standard vs Pro project structure
 docs: Update PROJECT_COMPLIANCE_REPORT.md to version 1.1
 ```
 

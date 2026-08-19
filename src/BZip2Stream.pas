@@ -306,8 +306,6 @@ end;
 procedure LoadBZip2DLL;
 var
   DLLPath: string;
-  ExePath: string;
-  LibPath: string;
   LastError: DWORD;
   ErrorMsg: array[0..1023] of Char;
 begin
@@ -321,7 +319,7 @@ begin
     // Continue, DLL might already exist
   end;
   
-  // Try AppData location first
+  // Load only from the administrator-protected library directory.
   DLLPath := GetLibraryPath + 'libbz2.dll';
   if FileExists(DLLPath) then
   begin
@@ -330,43 +328,16 @@ begin
       LastError := GetLastError;
   end;
   
-  // If not found, try exe directory
   if BZip2Handle = 0 then
   begin
-    ExePath := ExtractFilePath(ParamStr(0)) + 'libbz2.dll';
-    if FileExists(ExePath) then
-    begin
-      BZip2Handle := LoadLibrary(PChar(ExePath));
-      if BZip2Handle = 0 then
-        LastError := GetLastError;
-    end;
-  end;
-  
-  // Try lib/ subdirectory
-  if BZip2Handle = 0 then
-  begin
-    LibPath := ExtractFilePath(ParamStr(0)) + 'lib\libbz2.dll';
-    if FileExists(LibPath) then
-    begin
-      BZip2Handle := LoadLibrary(PChar(LibPath));
-      if BZip2Handle = 0 then
-        LastError := GetLastError;
-    end;
-  end;
-  
-  if BZip2Handle = 0 then
-  begin
+    if LastError = 0 then
+      LastError := ERROR_FILE_NOT_FOUND;
     FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nil, LastError, 0, 
-                  ErrorMsg, SizeOf(ErrorMsg), nil);
+                  ErrorMsg, Length(ErrorMsg), nil);
     raise EBZip2Error.CreateFmt(
-      'Failed to load libbz2.dll. Tried:' + #13#10 +
-      '  1. %s' + #13#10 +
-      '  2. %s' + #13#10 +
-      '  3. %s' + #13#10 +
-      'Windows Error %d: %s' + #13#10 +
-      'To enable BZIP2 support, download libbz2.dll from:' + #13#10 +
-      'https://sourceforge.net/projects/gnuwin32/files/bzip2/',
-      [DLLPath, ExePath, LibPath, LastError, Trim(string(ErrorMsg))]);
+      'Failed to load libbz2.dll from protected location %s.' + #13#10 +
+      'Windows Error %d: %s',
+      [DLLPath, LastError, Trim(string(ErrorMsg))]);
   end;
     
   @_BZ2_bzDecompressInit := GetProcAddress(BZip2Handle, 'BZ2_bzDecompressInit');

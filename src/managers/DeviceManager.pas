@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Device Manager Unit                                          }
 {                                                                              }
@@ -18,10 +18,6 @@
 {******************************************************************************}
 
 unit DeviceManager;
-
-{$IFDEF FPC}
-  {$MODE Delphi}
-{$ENDIF}
 
 interface
 
@@ -172,7 +168,7 @@ begin
   Result := 0;
   
   try
-    CoInitialize(nil);
+    CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
     try
       WMI := CreateOleObject('WbemScripting.SWbemLocator');
       Services := WMI.ConnectServer('.', 'root\CIMV2', '', '');
@@ -209,7 +205,7 @@ begin
   Size := 0;
   
   try
-    CoInitialize(nil);
+    CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
     try
       WMI := CreateOleObject('WbemScripting.SWbemLocator');
       Services := WMI.ConnectServer('.', 'root\CIMV2', '', '');
@@ -250,7 +246,7 @@ begin
   Result := False;
   
   try
-    CoInitialize(nil);
+    CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
     try
       WMI := CreateOleObject('WbemScripting.SWbemLocator');
       Services := WMI.ConnectServer('.', 'root\CIMV2', '', '');

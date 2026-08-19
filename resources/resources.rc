@@ -13,8 +13,8 @@ LIBLZMADLL RCDATA "liblzma.dll"
 
 // Version information
 1 VERSIONINFO
-FILEVERSION 2,2,0,0
-PRODUCTVERSION 2,2,0,0
+FILEVERSION 2,3,0,0
+PRODUCTVERSION 2,3,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -27,12 +27,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ImageWriter Project"
             VALUE "FileDescription", "ImageWriter - Disk Image Writer/Reader"
-            VALUE "FileVersion", "2.2.0.0"
+            VALUE "FileVersion", "2.3.0.0"
             VALUE "InternalName", "ImageWriter"
             VALUE "LegalCopyright", "GPL v2 License"
             VALUE "OriginalFilename", "ImageWriter.exe"
             VALUE "ProductName", "ImageWriter"
-            VALUE "ProductVersion", "2.2.0.0"
+            VALUE "ProductVersion", "2.3.0.0"
             VALUE "Comments", "Write disk images to USB drives and SD cards. Supports ZIP/GZIP streaming compression."
         END
     END

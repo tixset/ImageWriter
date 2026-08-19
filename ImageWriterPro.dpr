@@ -13,7 +13,8 @@
 {                                                                              }
 {  Description:                                                                }
 {    Main entry point for ImageWriter Pro application.                        }
-{    Enhanced version with network share support and worker process mode.     }
+{    Enhanced version with network share support and Windows Service for      }
+{    privileged disk operations without UAC prompts.                          }
 {                                                                              }
 {******************************************************************************}
 
@@ -29,7 +30,7 @@ uses
   SysUtils,
   Forms,
   Dialogs,
-  MainForm in 'src\mainform.pas' {MainForm},
+  MainForm in 'src\MainForm.pas' {MainForm},
   ExtractZLib in 'src\ExtractZLib.pas',
   ElevationHelper in 'src\ElevationHelper.pas',
   IPCPipe in 'src\IPCPipe.pas',
@@ -50,7 +51,14 @@ uses
   ArchiveHandler in 'src\managers\ArchiveHandler.pas',
   ArchivePartitionReader in 'src\managers\ArchivePartitionReader.pas',
   DeviceBenchmark in 'src\managers\DeviceBenchmark.pas',
-  BenchmarkForm in 'src\BenchmarkForm.pas' {BenchmarkForm};
+  DeviceHealthManager in 'src\managers\DeviceHealthManager.pas',
+  BenchmarkForm in 'src\BenchmarkForm.pas' {BenchmarkForm},
+  ImageWriterSvc in 'src\ImageWriterSvc.pas',
+  ServiceIPC in 'src\ServiceIPC.pas',
+  BatchLogHelper in 'src\managers\BatchLogHelper.pas',
+  ConsoleMode in 'src\ConsoleMode.pas',
+  LoaderForm in 'src\LoaderForm.pas',
+  htmlview in 'lib\HtmlViewer\source\htmlview.pas';
 
 type
   TExceptionLogger = class
@@ -68,7 +76,7 @@ var
   LogFileName: string;
 begin
   // Suppress default error dialog - log exception to file instead
-  LogMsg := '[' + FormatDateTime('yyyy-mm-dd hh:nn:ss', Now) + '] EXCEPTION: ' + 
+  LogMsg := '[' + FormatDateTime('yyyy-mm-dd hh:nn:ss', Now) + '] EXCEPTION: ' +
             E.ClassName + ': ' + E.Message;
   
   try
@@ -91,8 +99,7 @@ begin
   if Assigned(AppMainForm) then
   begin
     try
-      with TMainForm(AppMainForm) do
-        MemoLog.Lines.Add('[ERROR] ' + E.ClassName + ': ' + E.Message);
+      TMainForm(AppMainForm).HandleLog(E.ClassName + ': ' + E.Message, llError);
     except
       // Ignore
     end;
@@ -100,15 +107,29 @@ begin
 end;
 
 begin
-  // Check if running in worker mode
+  // === Install Service ===
+  if (ParamCount > 0) and (ParamStr(1) = '--install') then
+  begin
+    InstallService;
+    Exit;
+  end;
+
+  // === Uninstall Service ===
+  if (ParamCount > 0) and (ParamStr(1) = '--uninstall') then
+  begin
+    UninstallService;
+    Exit;
+  end;
+
+  // === Worker Mode (legacy, for backward compatibility) ===
   if (ParamCount > 0) and (ParamStr(1) = '--worker') then
   begin
-    // Worker mode: execute disk operations with elevated privileges
     ExitCode := ExecuteWorkerMode;
     Exit;
   end;
 
-  // Normal GUI mode - check for single instance
+  // === GUI Mode ===
+  // Check for single instance
   GMutex := CreateMutex(nil, True, 'Global\ImageWriterPro_GUI_Mutex');
   if GetLastError = ERROR_ALREADY_EXISTS then
   begin

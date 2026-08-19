@@ -2,7 +2,7 @@
 
 ## Обзор
 
-ImageWriter 2.2.0+ включает комплексную систему мониторинга здоровья устройств для предотвращения потери данных и обнаружения проблемных накопителей.
+ImageWriter 2.3.0 включает систему мониторинга состояния устройств для обнаружения потенциально проблемных накопителей перед записью.
 
 ## Возможности
 
@@ -33,7 +33,7 @@ ImageWriter 2.2.0+ включает комплексную систему мон
 Сохраняется до 100 измерений SMART для каждого устройства:
 - Анализ роста температуры
 - Отслеживание увеличения плохих секторов
-- Прогнозирование отказа накопителя
+- Выявление ухудшающегося тренда по накопленной в текущем сеансе истории
 
 ### 3. Защита от записи на проблемные устройства
 
@@ -55,24 +55,24 @@ ImageWriter 2.2.0+ включает комплексную систему мон
 - ❌ **Красный фон**: Критические проблемы
 - ❔ **Белый фон**: Статус неизвестен
 
-#### Иконки статуса
-- `✅` Healthy
-- `⚠️` Warning
-- `❌` Critical
-- `❔` Unknown
+#### Маркеры статуса
+- `[OK]` Healthy
+- `[!]` Warning
+- `[X]` Critical
+- `[?]` Unknown
 
 ### 5. Tooltip с кратким отчётом
 
 При наведении на устройство в ComboBox показывается:
 ```
-✅ SanDisk Ultra USB Device
-Health: ✅ Healthy
+[OK] SanDisk Ultra USB Device
+Health: [OK] Healthy
 ```
 
 Или для проблемного устройства:
 ```
-❌ Generic Flash Disk
-Health: ❌ 2 CRITICAL issues
+[X] Generic Flash Disk
+Health: [X] 2 CRITICAL issues
 ```
 
 ### 6. Кнопка "Health Report"
@@ -91,7 +91,7 @@ Health: ❌ 2 CRITICAL issues
 
 Device: SanDisk Ultra USB Device
 Serial: 4C530001240114104070
-Status: ❌
+Status: [X]
 Last Check: 25.12.2025 13:35:58
 
 Issues Found:
@@ -142,7 +142,7 @@ Trend Analysis (5 measurements):
 3. Просмотрите детальную информацию
 
 ### Запись на проблемное устройство
-- **CRITICAL**: Запись заблокирована, появляется предупреждение
+- **CRITICAL**: Запись блокируется, появляется сообщение об ошибке
 - **WARNING**: Показывается диалог подтверждения
 - **Healthy**: Запись выполняется без задержек
 
@@ -206,8 +206,8 @@ Partition Table Diagnostics:
     End LBA 500118158 > Max LBA 30603279 (237.87 GB > 14.60 GB)
     
 Health Summary:
-  Status: ❌ CRITICAL - 1 critical issue(s), 1 warning(s)
-  Recommendation: Partition table is corrupted - reformat the device
+  Status: [!] WARNING - 2 issue(s) detected
+  Recommendation: Use with caution, monitor device health
 ```
 
 ### 2. Изношенная флешка
@@ -219,7 +219,7 @@ SMART Diagnostics:
   ID 197 (Pending Sectors): 3 [!] CRITICAL - unstable sectors!
   
 Health Summary:
-  Status: ❌ CRITICAL - 1 critical issue(s), 2 warning(s)
+  Status: [X] CRITICAL - 1 critical issue(s), 2 warning(s)
   Recommendation: Do NOT use this device for important data!
 ```
 
@@ -229,7 +229,7 @@ SMART Diagnostics:
   Temperature: 75°C [!] Overheating - critical!
   
 Health Summary:
-  Status: ❌ CRITICAL - 1 critical issue(s), 0 warning(s)
+  Status: [X] CRITICAL - 1 critical issue(s), 0 warning(s)
   Recommendation: Do NOT use this device for important data!
 ```
 
@@ -247,7 +247,7 @@ Health Summary:
    - При перезапуске приложения история обнуляется
    - Планируется сохранение в INI-файл в будущих версиях
 
-## Версионность
+## История функции
 
 - **2.2.0**: Базовая диагностика (WMI, SMART, Partition validation)
 - **2.2.1**: Добавлены визуальные индикаторы и Health Report
@@ -255,5 +255,6 @@ Health Summary:
 
 ## См. также
 
-- [RTF_LOG_FORMATTING_GUIDE.md](RTF_LOG_FORMATTING_GUIDE.md) - Принципы цветового кодирования
-- [LOGUTILS_INTEGRATION_GUIDE.md](LOGUTILS_INTEGRATION_GUIDE.md) - Система логирования
+- [README.md](README.md) - Основная документация проекта
+- [README.ru.md](README.ru.md) - Документация на русском языке
+- [COMMIT_CONVENTIONS.md](COMMIT_CONVENTIONS.md) - Стандарты оформления коммитов

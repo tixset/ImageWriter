@@ -28,7 +28,7 @@ uses
   SysUtils,
   Forms,
   Dialogs,
-  MainForm in 'src\mainform.pas' {MainForm},
+  MainForm in 'src\MainForm.pas' {MainForm},
   ExtractZLib in 'src\ExtractZLib.pas',
   ElevationHelper in 'src\ElevationHelper.pas',
   IPCPipe in 'src\IPCPipe.pas',
@@ -50,7 +50,10 @@ uses
   ArchiveHandler in 'src\managers\ArchiveHandler.pas',
   ArchivePartitionReader in 'src\managers\ArchivePartitionReader.pas',
   DeviceBenchmark in 'src\managers\DeviceBenchmark.pas',
-  BenchmarkForm in 'src\BenchmarkForm.pas' {BenchmarkForm};
+  DeviceHealthManager in 'src\managers\DeviceHealthManager.pas',
+  BenchmarkForm in 'src\BenchmarkForm.pas' {BenchmarkForm},
+  LoaderForm in 'src\LoaderForm.pas',
+  htmlview in 'lib\HtmlViewer\source\htmlview.pas';
 
 type
   TExceptionLogger = class
@@ -91,8 +94,7 @@ begin
   if Assigned(AppMainForm) then
   begin
     try
-      with TMainForm(AppMainForm) do
-        MemoLog.Lines.Add('[ERROR] ' + E.ClassName + ': ' + E.Message);
+      TMainForm(AppMainForm).HandleLog(E.ClassName + ': ' + E.Message, llError);
     except
       // Ignore
     end;

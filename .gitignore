@@ -48,6 +48,20 @@ __recovery/
 ModelSupport/
 ModelSupport_*/
 
+# Runtime logs and service logs (generated at runtime)
+*.log
+log/
+
+# Temporary debug/build output files
+debug_output.txt
+build_svc_err.txt
+build_svc_out.txt
+query
+queryex
+
+# Build output directory
+build_temp/
+
 # Compiled Resource files
 *.res
 !resources/*.res

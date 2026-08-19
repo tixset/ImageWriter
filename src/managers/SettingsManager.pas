@@ -76,22 +76,15 @@ begin
 end;
 
 function TSettingsManager.GetAppDataPath: string;
-const
-  CSIDL_LOCAL_APPDATA = $001C;  // Local AppData folder constant
-var
-  Path: array[0..MAX_PATH] of Char;
 begin
-  // Try to get LocalAppData folder (%LOCALAPPDATA%)
-  if SHGetFolderPath(0, CSIDL_LOCAL_APPDATA, 0, 0, @Path) = S_OK then
-  begin
-    Result := IncludeTrailingPathDelimiter(Path) + 'ImageWriter\';
-    // Create directory if it doesn't exist
-    if not DirectoryExists(Result) then
-      ForceDirectories(Result);
-  end
-  else
-    // Fallback to application directory if AppData not available
-    Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
+  Result := SysUtils.GetEnvironmentVariable('LOCALAPPDATA');
+  if Result = '' then
+    Result := SysUtils.GetEnvironmentVariable('APPDATA');
+  if Result = '' then
+    Result := ExtractFilePath(ParamStr(0));
+  Result := IncludeTrailingPathDelimiter(Result) + 'ImageWriter\';
+  if not DirectoryExists(Result) then
+    ForceDirectories(Result);
 end;
 
 function TSettingsManager.GetDefaultConfigPath: string;
@@ -258,6 +251,7 @@ procedure TSettingsManager.AddToFileHistory(ComboBox: TComboBox; const FilePath:
 var
   NormalizedPath: string;
   idx: Integer;
+  SavedText: string;
 begin
   if not Assigned(ComboBox) then
     Exit;
@@ -267,6 +261,10 @@ begin
 
   // Normalize path
   NormalizedPath := ExpandFileName(FilePath);
+
+  // Save current text: Items.Delete may clear it when the deleted item matches
+  // the combobox's current text (Delphi TComboBox behaviour).
+  SavedText := ComboBox.Text;
 
   // Check if already in list
   idx := ComboBox.Items.IndexOf(NormalizedPath);
@@ -279,6 +277,10 @@ begin
   // Limit to max items
   while ComboBox.Items.Count > FMaxHistoryItems do
     ComboBox.Items.Delete(ComboBox.Items.Count - 1);
+
+  // Restore text in case Items manipulation cleared it
+  if ComboBox.Text = '' then
+    ComboBox.Text := SavedText;
 
   // Save updated history
   SaveFileHistory(ComboBox);

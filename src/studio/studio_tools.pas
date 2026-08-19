@@ -1,8 +1,4 @@
-unit studio_tools;
-
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
+﻿unit studio_tools;
 
 interface
 
@@ -12,7 +8,7 @@ uses windows, classes;
 uses classes;
 {$ENDIF}
 
-const AppVersion = '2.1.0';
+const AppVersion = '2.3.0';
 
 type
 ProgressEvent = function (Progress : Int64; Error : DWORD) : Boolean of object;
@@ -27,8 +23,6 @@ function GetSize(h : THandle) : Int64;
 procedure DoDD(InFile : String; OutFile : String; BlockSize : Int64; Count : Int64; Skip : Int64; Seek : int64; NoTruncateOut : Boolean; StopType : Boolean; Callback : ProgressEvent);
 function StartsWith(S : String; Start : String; var Value : String) : Boolean;
 function EndsWith(S : String; Ends : String; var Value : String) : Boolean;
-function GetDriveStrings(StringList : TStringList) : Boolean;
-function GetDriveTypeDescription(DriveType : Integer) : String;
 
 implementation
 
@@ -68,7 +62,7 @@ begin
      nil
    );
    if Len > 0 then
-     TLogUtils.Error('ERROR ' + Action + ': ' + IntToStr(ErrCode) + ' ' + StrPas(@Buffer))
+     TLogUtils.Error('ERROR ' + Action + ': ' + IntToStr(ErrCode) + ' ' + string(PWideChar(@Buffer)))
    else
      TLogUtils.Error('ERROR ' + Action + ': ' + IntToStr(ErrCode));
 {$ELSE}
@@ -151,8 +145,6 @@ end;
 {$ELSE}
 function LoadDiskResource(Name : String) : String;
 begin
-   // use my code to load it...
-   TLogUtils.Warning('LoadDiskResource NYI');
    Result := '';
 end;
 {$ENDIF}
@@ -595,18 +587,18 @@ begin
             end
             else if StartsWith(OutFile, '\\?\', Value) then
             begin
-         //      Log('Native write NYI');
-               // do a native open
-               Value := '\??\' + Value;
-               //Log('ntopen ' + Value);
-               h := NTCreateFile(PChar(Value), GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, 0);
+               // Use Win32 CreateFile for raw device access.
+               // NtOpenFile was used historically but fails with error 0 on modern Windows
+               // when another process briefly holds the disk (e.g. Windows mount manager).
+               // CreateFile with FILE_SHARE_READ|FILE_SHARE_WRITE is the correct approach.
+               h := CreateFile(PChar(OutFile), GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, 0);
                if h <> INVALID_HANDLE_VALUE then
                begin
                   OutBinFile.AssignHandle(h);
                end
                else
                begin
-                  ShowError('native opening file');
+                  ShowError('opening device for write');
                   exit;
                end;
             end
@@ -849,79 +841,5 @@ procedure DoDD(InFile : String; OutFile : String; BlockSize : Int64; Count : Int
 begin
 end;
 {$ENDIF}
-
-{$IFDEF WIN32}
-function GetDriveStrings(StringList : TStringList) : Boolean;
-var
-   Error : DWORD;
-   Buffer : String;
-   i : DWORD;
-   S : String;
-   DriveType : UINT;
-begin
-   SetLength(Buffer, 4096);
-   Error := GetLogicalDriveStrings(Length(Buffer), PCHAR(Buffer));
-   if Error = 0 then
-   begin
-      Result := false;
-      exit;
-   end;
-
-   SetLength(Buffer, Error);
-
-   S := '';
-   i := 1;
-   while i <= Error do
-   begin
-      if Buffer[i] = #0 then
-      begin
-         DriveType := GetDriveType(PCHAR(S));
-         StringList.AddObject(S, TObject(DriveType));
-         S := '';
-      end
-      else
-      begin
-         S := S + Buffer[i];
-      end;
-      i := i + 1;
-   end;
-
-   Result := True;
-
-end;
-
-// Pass in the drive type as returned by GetDriveStrings or GetDriveType
-function GetDriveTypeDescription(DriveType : Integer) : String;
-begin
-   case DriveType of
-      DRIVE_UNKNOWN:       Result := 'drive type cannot be determined';
-      DRIVE_NO_ROOT_DIR:   Result := 'no volume mounted';
-      DRIVE_REMOVABLE:     Result := 'removeable media';
-      DRIVE_FIXED:         Result := 'fixed media';
-      DRIVE_REMOTE:        Result := 'network drive';
-      DRIVE_CDROM:         Result := 'CD-ROM';
-      DRIVE_RAMDISK:       Result := 'RAM disk';
-   else
-      Result := 'Unknown';
-   end;
-end;
-{$ELSE}
-function GetDriveStrings(StringList : TStringList) : Boolean;
-begin
-   StringList.Add('/');
-   Result := True;
-end;
-
-function GetDriveTypeDescription(DriveType : Integer) : String;
-begin
-   Result := 'Fileststem';
-end;
-{$ENDIF}
-
-{
-   boot.img,x86 boot disk,For CD install where booting from CD is not supported,TRUE
-   boot_drv.img,x86 driver disk,Extra drivers for x86 boot disk,FALSE
-   bootnet.img,x86 network boot disk,For Network installs,FALSE
-}
 
 end.

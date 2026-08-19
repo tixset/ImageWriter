@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Worker Commands Unit                                         }
 {                                                                              }
@@ -18,10 +18,6 @@
 
 unit WorkerCommands;
 
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
-
 interface
 
 uses
@@ -35,7 +31,194 @@ implementation
 uses
   WinIOCTL, volume, BinFile, Native;
 
+type
+  // Groups per-connection handle state together.
+  // Serves one connection at a time (nMaxInstances=1), so a single record is sufficient.
+  TWorkerContext = record
+    DeviceHandle: THandle; // Opened by OPENDEVICE/OPENDEVICEREAD, closed by CLOSEDEVICE
+    LockHandle: THandle;   // Kept open to maintain FSCTL_LOCK_VOLUME across IPC commands
+  end;
+
+var
+  GWorkerCtx: TWorkerContext = (DeviceHandle: INVALID_HANDLE_VALUE; LockHandle: INVALID_HANDLE_VALUE);
+
+// Validate that a device path is a safe physical device path.
+// Both \\.\PhysicalDriveN and \\?\PhysicalDriveN forms (N = 0..99) are accepted.
+// The GUI uses GetDevicePath() which produces \\?\PhysicalDriveN; the two forms
+// are functionally equivalent for physical device access on Windows.
+// Prevents arbitrary file/device writes from unprivileged GUI clients.
+function IsValidDevicePath(const Path: string): Boolean;
+var
+  Suffix: string;
+  NumPart: string;
+  i: Integer;
+begin
+  Result := False;
+  // Accept both \\.\PhysicalDriveN and \\?\PhysicalDriveN
+  if Length(Path) < 5 then
+    Exit;
+  // Check common prefix \\.\ or \\?\
+  if (Path[1] <> '\') or (Path[2] <> '\') or (Path[4] <> '\') then
+    Exit;
+  if (Path[3] <> '.') and (Path[3] <> '?') then
+    Exit;
+  // Remainder after the 4-char prefix must be PhysicalDriveN
+  Suffix := Copy(Path, 5, MaxInt);
+  if CompareText(Copy(Suffix, 1, 13), 'PhysicalDrive') <> 0 then
+    Exit;
+  // The rest must be one or two decimal digits only (drive 0..99)
+  NumPart := Copy(Suffix, 14, MaxInt);
+  if (Length(NumPart) = 0) or (Length(NumPart) > 2) then
+    Exit;
+  for i := 1 to Length(NumPart) do
+    if not (NumPart[i] in ['0'..'9']) then
+      Exit;
+  Result := True;
+end;
+
+function ExtractPhysicalDiskNumber(const Path: string; out DiskNumber: Integer): Boolean;
+begin
+  Result := IsValidDevicePath(Path);
+  if not Result then
+  begin
+    DiskNumber := -1;
+    Exit;
+  end;
+  DiskNumber := StrToIntDef(Copy(Path, 18, MaxInt), -1);
+  Result := DiskNumber >= 0;
+end;
+
+function IsValidVolumePath(const Path: string): Boolean;
+begin
+  Result := (Length(Path) = 6) and
+    (Copy(Path, 1, 4) = '\\.\') and
+    (UpCase(Path[5]) in ['A'..'Z']) and (Path[6] = ':');
+end;
+
+function IsSystemVolumePath(const Path: string): Boolean;
+var
+  SystemDrive: string;
+begin
+  SystemDrive := GetEnvironmentVariable('SystemDrive');
+  Result := IsValidVolumePath(Path) and (Length(SystemDrive) >= 2) and
+    (UpCase(Path[5]) = UpCase(SystemDrive[1]));
+end;
+
+function GetSystemPhysicalDiskNumber(out DiskNumber: Integer): Boolean;
+var
+  SystemDrive, VolumePath, DeviceName: string;
+  VolumeHandle: THandle;
+  Offset, ExtentLength: Int64;
+  MarkerPos, NumberStart: Integer;
+  NumberText: string;
+begin
+  Result := False;
+  DiskNumber := -1;
+  SystemDrive := GetEnvironmentVariable('SystemDrive');
+  if Length(SystemDrive) < 2 then
+    Exit;
+  VolumePath := '\\.\' + Copy(SystemDrive, 1, 2);
+  VolumeHandle := CreateFile(PChar(VolumePath), 0,
+    FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
+  if VolumeHandle = INVALID_HANDLE_VALUE then
+    Exit;
+  try
+    DeviceName := '';
+    Offset := 0;
+    ExtentLength := 0;
+    if not GetDiskExtents(VolumeHandle, DeviceName, Offset, ExtentLength) then
+      Exit;
+  finally
+    CloseHandle(VolumeHandle);
+  end;
+
+  MarkerPos := Pos('HARDDISK', UpperCase(DeviceName));
+  if MarkerPos = 0 then
+    Exit;
+  NumberStart := MarkerPos + Length('HARDDISK');
+  NumberText := '';
+  while (NumberStart <= Length(DeviceName)) and
+    (DeviceName[NumberStart] in ['0'..'9']) do
+  begin
+    NumberText := NumberText + DeviceName[NumberStart];
+    Inc(NumberStart);
+  end;
+  DiskNumber := StrToIntDef(NumberText, -1);
+  Result := DiskNumber >= 0;
+end;
+
+function IsRemovablePhysicalDisk(DiskNumber: Integer): Boolean;
+var
+  Locator, WMIService, Disks, Disk: OleVariant;
+  Enum: IEnumVariant;
+  Value: OleVariant;
+  Fetched: Cardinal;
+  MediaType, InterfaceType: string;
+  InitResult: HRESULT;
+begin
+  Result := False;
+  InitResult := CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
+  if Failed(InitResult) and (InitResult <> RPC_E_CHANGED_MODE) then
+    Exit;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    WMIService := Locator.ConnectServer('.', 'root\CIMV2', '', '');
+    Disks := WMIService.ExecQuery(Format(
+      'SELECT MediaType, InterfaceType FROM Win32_DiskDrive WHERE Index=%d',
+      [DiskNumber]));
+    Enum := IUnknown(Disks._NewEnum) as IEnumVariant;
+    if Enum.Next(1, Value, Fetched) = S_OK then
+    begin
+      try
+        Disk := Value;
+        MediaType := UpperCase(VarToStr(Disk.MediaType));
+        InterfaceType := UpperCase(VarToStr(Disk.InterfaceType));
+        Result := (Pos('REMOVABLE', MediaType) > 0) or
+          (InterfaceType = 'USB');
+      finally
+        VarClear(Value);
+      end;
+    end;
+  except
+    // Fail closed when WMI cannot prove the target is removable/USB media.
+    Result := False;
+  end;
+  if (InitResult = S_OK) or (InitResult = S_FALSE) then
+    CoUninitialize;
+end;
+
+function IsDiskWriteAllowed(const Path: string; out Reason: string): Boolean;
+var
+  DiskNumber, SystemDiskNumber: Integer;
+begin
+  Result := False;
+  Reason := '';
+  if not ExtractPhysicalDiskNumber(Path, DiskNumber) then
+  begin
+    Reason := 'Invalid device path. Only PhysicalDrive0..99 paths are accepted.';
+    Exit;
+  end;
+  if not GetSystemPhysicalDiskNumber(SystemDiskNumber) then
+  begin
+    Reason := 'Cannot determine the Windows system disk; refusing write access.';
+    Exit;
+  end;
+  if DiskNumber = SystemDiskNumber then
+  begin
+    Reason := 'Writing to the Windows system disk is prohibited.';
+    Exit;
+  end;
+  if not IsRemovablePhysicalDisk(DiskNumber) then
+  begin
+    Reason := 'Target is not verified by Windows as removable or USB media.';
+    Exit;
+  end;
+  Result := True;
+end;
+
 // Lock volume with elevated privileges
+// The handle is kept open (stored in GWorkerCtx.LockHandle) because FSCTL_LOCK_VOLUME
+// releases the lock as soon as the handle is closed.
 function LockVolumeWorker(const VolumePath: string): Boolean;
 var
   VolumeHandle: THandle;
@@ -43,74 +226,68 @@ var
   Retries: Integer;
 begin
   Result := False;
-  
+
+  // Release any previously held lock
+  if GWorkerCtx.LockHandle <> INVALID_HANDLE_VALUE then
+  begin
+    CloseHandle(GWorkerCtx.LockHandle);
+    GWorkerCtx.LockHandle := INVALID_HANDLE_VALUE;
+  end;
+
   // Open volume with admin rights
   VolumeHandle := CreateFile(PChar(VolumePath), GENERIC_READ or GENERIC_WRITE,
     FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
-  
+
   if VolumeHandle = INVALID_HANDLE_VALUE then
     Exit;
-  
-  try
-    // Try to lock volume (retry up to 10 times)
-    Retries := 0;
-    while Retries < 10 do
+
+  // Try to lock volume (retry up to 10 times)
+  Retries := 0;
+  while Retries < 10 do
+  begin
+    if DeviceIoControl(VolumeHandle, FSCTL_LOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil) then
     begin
-      if DeviceIoControl(VolumeHandle, FSCTL_LOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil) then
-      begin
-        Result := True;
-        Exit;
-      end;
-      Inc(Retries);
-      Sleep(500);
+      GWorkerCtx.LockHandle := VolumeHandle;  // Keep open to maintain the lock
+      Result := True;
+      Exit;
     end;
-  finally
-    CloseHandle(VolumeHandle);
+    Inc(Retries);
+    Sleep(500);
   end;
+
+  // All retries exhausted — close the handle
+  CloseHandle(VolumeHandle);
 end;
 
-// Unlock volume with elevated privileges
+// Unlock volume using the same handle that was used to lock it
 function UnlockVolumeWorker(const VolumePath: string): Boolean;
 var
-  VolumeHandle: THandle;
   BytesReturned: DWORD;
 begin
   Result := False;
-  
-  // Open volume with admin rights
-  VolumeHandle := CreateFile(PChar(VolumePath), GENERIC_READ or GENERIC_WRITE,
-    FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
-  
-  if VolumeHandle = INVALID_HANDLE_VALUE then
+
+  if GWorkerCtx.LockHandle = INVALID_HANDLE_VALUE then
     Exit;
-  
+
   try
-    Result := DeviceIoControl(VolumeHandle, FSCTL_UNLOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
+    Result := DeviceIoControl(GWorkerCtx.LockHandle, FSCTL_UNLOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
   finally
-    CloseHandle(VolumeHandle);
+    CloseHandle(GWorkerCtx.LockHandle);
+    GWorkerCtx.LockHandle := INVALID_HANDLE_VALUE;
   end;
 end;
 
-// Dismount volume with elevated privileges
+// Dismount volume using the handle that is already locked.
+// FSCTL_DISMOUNT_VOLUME must be sent on the same handle that holds
+// FSCTL_LOCK_VOLUME; opening a second handle will fail on Windows 10+.
 function DismountVolumeWorker(const VolumePath: string): Boolean;
 var
-  VolumeHandle: THandle;
   BytesReturned: DWORD;
 begin
   Result := False;
-  
-  // Open volume with admin rights
-  VolumeHandle := CreateFile(PChar(VolumePath), GENERIC_READ or GENERIC_WRITE,
-    FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
-  
-  if VolumeHandle = INVALID_HANDLE_VALUE then
+  if GWorkerCtx.LockHandle = INVALID_HANDLE_VALUE then
     Exit;
-  
-  try
-    Result := DeviceIoControl(VolumeHandle, FSCTL_DISMOUNT_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
-  finally
-    CloseHandle(VolumeHandle);
-  end;
+  Result := DeviceIoControl(GWorkerCtx.LockHandle, FSCTL_DISMOUNT_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
 end;
 
 // Get disk size
@@ -131,6 +308,16 @@ begin
 end;
 
 // Get WMI disk information
+function FormatDiskSize(Bytes: Int64): string;
+begin
+  if Bytes >= 1073741824 then
+    Result := FormatFloat('0.## GB', Bytes / 1073741824)
+  else if Bytes >= 1048576 then
+    Result := FormatFloat('0.## MB', Bytes / 1048576)
+  else
+    Result := IntToStr(Bytes) + ' B';
+end;
+
 function GetDiskInfoWMIWorker(DiskNumber: Integer): string;
 var
   Locator, WMIService, DiskDrive, Disks: OleVariant;
@@ -145,7 +332,7 @@ begin
   Result := '';
   Result_ := TStringList.Create;
   try
-    CoInitialize(nil);
+    CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
     try
       // Connect to WMI
       Locator := CreateOleObject('WbemScripting.SWbemLocator');
@@ -183,7 +370,7 @@ begin
           if not VarIsNull(DiskDrive.FirmwareRevision) then
             Result_.Add('  Firmware: ' + Trim(VarToStr(DiskDrive.FirmwareRevision)));
           if not VarIsNull(DiskDrive.Size) then
-            Result_.Add('  Capacity: ' + VarToStr(DiskDrive.Size));
+            Result_.Add('  Capacity: ' + FormatDiskSize(StrToInt64Def(VarToStr(DiskDrive.Size), 0)));
           
           Result_.Add('');
           
@@ -377,6 +564,12 @@ var
   DiskNum: Integer;
   DiskPath: string;
   DiskSize: Int64;
+  BytesWritten: DWORD;
+  BytesRead: DWORD;
+  BlockSz: Int64;
+  ReadBuf: Pointer;
+  ReadData: string;
+  SkipAutoResponse: Boolean;
 begin
   Params := TStringList.Create;
   try
@@ -404,6 +597,7 @@ begin
             
             Cmd := UpperCase(Params[0]);
             Response := '';
+            SkipAutoResponse := False;
             
             try
               if Cmd = 'GETDISKINFO' then
@@ -457,7 +651,11 @@ begin
                 // Lock volume with elevated privileges
                 if Params.Count >= 2 then
                 begin
-                  if LockVolumeWorker(Params[1]) then
+                  if not IsValidVolumePath(Params[1]) then
+                    Response := 'ERROR: Invalid volume path.'
+                  else if IsSystemVolumePath(Params[1]) then
+                    Response := 'ERROR: Locking the Windows system volume is prohibited.'
+                  else if LockVolumeWorker(Params[1]) then
                     Response := 'OK'
                   else
                     Response := 'ERROR: Failed to lock volume';
@@ -483,13 +681,212 @@ begin
                 // Dismount volume with elevated privileges
                 if Params.Count >= 2 then
                 begin
-                  if DismountVolumeWorker(Params[1]) then
+                  if not IsValidVolumePath(Params[1]) then
+                    Response := 'ERROR: Invalid volume path.'
+                  else if IsSystemVolumePath(Params[1]) then
+                    Response := 'ERROR: Dismounting the Windows system volume is prohibited.'
+                  else if DismountVolumeWorker(Params[1]) then
                     Response := 'OK'
                   else
                     Response := 'ERROR: Failed to dismount volume';
                 end
                 else
                   Response := 'ERROR: Missing volume path';
+              end
+              else if Cmd = 'OPENDEVICE' then
+              begin
+                // Open physical device for writing (service runs as LOCAL SYSTEM)
+                if Params.Count >= 2 then
+                begin
+                  // Enforce policy in the privileged process. Never trust the GUI
+                  // to filter out the Windows system disk or fixed internal disks.
+                  if not IsDiskWriteAllowed(Params[1], Response) then
+                  begin
+                    Response := 'ERROR: ' + Response;
+                  end
+                  else
+                  begin
+                    // Close previous handle if still open
+                    if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                    begin
+                      CloseHandle(GWorkerCtx.DeviceHandle);
+                      GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+                    end;
+
+                    // Open device with admin privileges (service runs as LOCAL SYSTEM)
+                    GWorkerCtx.DeviceHandle := CreateFile(
+                      PChar(Params[1]),
+                      GENERIC_WRITE,
+                      0, // Exclusive access
+                      nil,
+                      OPEN_EXISTING,
+                      FILE_ATTRIBUTE_NORMAL,
+                      0
+                    );
+
+                    if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                      Response := 'OK'
+                    else
+                      Response := 'ERROR: Failed to open device. Error: '
+                        + SysErrorMessage(GetLastError);
+                  end;
+                end
+                else
+                  Response := 'ERROR: Missing device path parameter';
+              end
+              else if Cmd = 'OPENDEVICEREAD' then
+              begin
+                // Open physical device for reading (service runs as LOCAL SYSTEM)
+                if Params.Count >= 2 then
+                begin
+                  // Security: only allow \\.\ PhysicalDriveN paths
+                  if not IsValidDevicePath(Params[1]) then
+                  begin
+                    Response := 'ERROR: Invalid device path. Only \\.\PhysicalDriveN paths are accepted.';
+                  end
+                  else
+                  begin
+                    if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                    begin
+                      CloseHandle(GWorkerCtx.DeviceHandle);
+                      GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+                    end;
+
+                    GWorkerCtx.DeviceHandle := CreateFile(
+                      PChar(Params[1]),
+                      GENERIC_READ,
+                      FILE_SHARE_READ,
+                      nil,
+                      OPEN_EXISTING,
+                      FILE_ATTRIBUTE_NORMAL,
+                      0
+                    );
+
+                    if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                      Response := 'OK'
+                    else
+                      Response := 'ERROR: Failed to open device for reading. Error: '
+                        + SysErrorMessage(GetLastError);
+                  end;
+                end
+                else
+                  Response := 'ERROR: Missing device path parameter';
+              end
+              else if Cmd = 'READBLOCK' then
+              begin
+                // Read one block from the open device handle and send it as ipcData.
+                // The caller must have called OPENDEVICEREAD first.
+                // Response is sent directly via ipcData / ipcCompleted — no ipcResponse.
+                SkipAutoResponse := True;
+                if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                begin
+                  if Params.Count >= 2 then
+                    BlockSz := StrToInt64Def(Params[1], 512)
+                  else
+                    BlockSz := 512;
+
+                  if (BlockSz < IPC_MIN_IO_BLOCK_SIZE) or
+                    (BlockSz > IPC_MAX_IO_BLOCK_SIZE) then
+                  begin
+                    SkipAutoResponse := False;
+                    Response := Format('ERROR: Block size must be between %d and %d bytes.',
+                      [IPC_MIN_IO_BLOCK_SIZE, IPC_MAX_IO_BLOCK_SIZE]);
+                  end
+                  else
+                  begin
+                    GetMem(ReadBuf, Integer(BlockSz));
+                    try
+                      BytesRead := 0;
+                      if ReadFile(GWorkerCtx.DeviceHandle, ReadBuf^, DWORD(BlockSz), BytesRead, nil) then
+                      begin
+                        if BytesRead > 0 then
+                        begin
+                          SetLength(ReadData, BytesRead);
+                          Move(ReadBuf^, ReadData[1], BytesRead);
+                          Pipe.SendMessage(ipcData, ReadData);
+                        end
+                        else
+                          Pipe.SendMessage(ipcCompleted, 'EOF');
+                      end
+                      else
+                      begin
+                        // Send error as ipcResponse so caller's ReceiveMessage loop can detect it
+                        Pipe.SendMessage(ipcResponse,
+                          'ERROR: ReadFile failed: ' + SysErrorMessage(GetLastError));
+                      end;
+                    finally
+                      FreeMem(ReadBuf);
+                    end;
+                  end;
+                end
+                else
+                begin
+                  SkipAutoResponse := False;
+                  Response := 'ERROR: Device not opened. Send OPENDEVICEREAD first.';
+                end;
+              end
+              else if Cmd = 'WRITEDATA' then
+              begin
+                // Write binary data block to device
+                // After this command, the client sends ipcData message(s)
+                // We need to read the next message from the pipe
+                if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                begin
+                  // Send acknowledgment that we're ready for data
+                  Pipe.SendMessage(ipcResponse, 'READY');
+                  
+                  // Read the next message which should be ipcData
+                  if Pipe.ReceiveMessage(MsgType, Data, 60000) then
+                  begin
+                    if MsgType = ipcData then
+                    begin
+                      // Write binary data to device
+                      if Length(Data) > 0 then
+                      begin
+                        // Data is AnsiString containing binary bytes
+                        // Write it directly to the device handle
+                        BytesWritten := 0;
+                        if WriteFile(GWorkerCtx.DeviceHandle, Data[1], Length(Data), BytesWritten, nil) then
+                        begin
+                          if BytesWritten = DWORD(Length(Data)) then
+                            Response := 'OK:' + IntToStr(BytesWritten)
+                          else
+                            Response := 'ERROR: Partial write. Written: ' + IntToStr(BytesWritten)
+                              + ' of ' + IntToStr(Length(Data));
+                        end
+                        else
+                          Response := 'ERROR: WriteFile failed. Error: '
+                            + SysErrorMessage(GetLastError);
+                      end
+                      else
+                        Response := 'ERROR: Empty data block';
+                    end
+                    else if MsgType = ipcCompleted then
+                    begin
+                      // End of data stream signal
+                      Response := 'COMPLETE';
+                    end
+                    else
+                      Response := 'ERROR: Expected ipcData, got ' + IntToStr(Ord(MsgType));
+                  end
+                  else
+                    Response := 'ERROR: Timeout waiting for data block';
+                end
+                else
+                  Response := 'ERROR: Device not opened. Send OPENDEVICE first.';
+              end
+              else if Cmd = 'CLOSEDEVICE' then
+              begin
+                // Close device handle
+                if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                begin
+                  FlushFileBuffers(GWorkerCtx.DeviceHandle);
+                  CloseHandle(GWorkerCtx.DeviceHandle);
+                  GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+                  Response := 'OK';
+                end
+                else
+                  Response := 'OK'; // Already closed
               end
               else
                 Response := 'ERROR: Unknown command: ' + Cmd;
@@ -498,9 +895,10 @@ begin
               on E: Exception do
                 Response := 'ERROR: ' + E.Message;
             end;
-            
-            // Send response
-            Pipe.SendMessage(ipcResponse, Response);
+
+            // Send response (READBLOCK sends its own response via ipcData/ipcCompleted)
+            if not SkipAutoResponse then
+              Pipe.SendMessage(ipcResponse, Response);
           end;
           
         ipcShutdown:

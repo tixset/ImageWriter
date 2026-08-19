@@ -1,4 +1,4 @@
-{******************************************************************************}
+﻿{******************************************************************************}
 {                                                                              }
 {  ImageWriter - Console Mode Unit                                            }
 {                                                                              }
@@ -18,10 +18,6 @@
 {******************************************************************************}
 
 unit ConsoleMode;
-
-{$IFDEF FPC}
-{$MODE Delphi}
-{$ENDIF}
 
 interface
 
@@ -59,7 +55,7 @@ uses
   ArchiveHandler, WinBinFile;
 
 const
-  VERSION = '2.2.0';
+  VERSION = '2.3.0';
   DEFAULT_BLOCK_SIZE = 1024 * 1024; // 1MB
 
 var
@@ -326,7 +322,7 @@ begin
   DeviceManager := TDeviceManager.Create;
   try
     // Initialize COM for WMI
-    CoInitialize(nil);
+    CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
     try
       // Get removable devices only
       DeviceManager.EnumerateDevices(Devices, False);
