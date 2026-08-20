@@ -117,7 +117,7 @@ type
 
   TZDecompressionStream = class(TCustomZStream)
   public
-    constructor Create(source: TStream);
+    constructor Create(source: TStream; windowBits: Integer = 15);
     destructor  Destroy; override;
 
     function  Read(var buffer; count: Longint): Longint; override;
@@ -324,7 +324,6 @@ procedure LoadZLibDLL;
 var
   DLLPath: string;
   LastError: DWORD;
-  ErrorMsg: array[0..1023] of Char;
 begin
   LastError := 0; // Initialize to avoid potential use of uninitialized variable
   if ZLibHandle <> 0 then
@@ -350,8 +349,6 @@ begin
   begin
     if LastError = 0 then
       LastError := ERROR_FILE_NOT_FOUND;
-    FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nil, LastError, 0, 
-                  ErrorMsg, Length(ErrorMsg), nil);
     raise Exception.CreateFmt(
       'Failed to load zlib1.dll from the protected location:%s' + #13#10 +
       '  %s%s' + #13#10 +
@@ -361,7 +358,7 @@ begin
       '  - Missing MSVC runtime (vcruntime140.dll)%s' + #13#10 +
       '  - File access denied (antivirus/permissions)',
       [#13#10, DLLPath, IfThen(FileExists(DLLPath), ' (exists)', ' (not found)'),
-       LastError, Trim(string(ErrorMsg)), #13#10, #13#10, #13#10]);
+       LastError, SysErrorMessage(LastError), #13#10, #13#10, #13#10]);
   end;
     
   @_deflateInit_ := GetProcAddress(ZLibHandle, 'deflateInit_');
@@ -752,14 +749,17 @@ end;
 
 {** TZDecompressionStream ***************************************************}
 
-constructor TZDecompressionStream.Create(source: TStream);
+constructor TZDecompressionStream.Create(source: TStream; windowBits: Integer);
 begin
   inherited Create(source);
 
   FZStream.next_in := FBuffer;
   FZStream.avail_in := 0;
 
-  ZDecompressCheck(InflateInit(FZStream));
+  // 15 expects a zlib wrapper. A negative value (normally -15) is used by
+  // callers that have already consumed a GZIP/ZIP wrapper and expose raw
+  // DEFLATE bytes to this stream.
+  ZDecompressCheck(InflateInit2(FZStream, windowBits));
 end;
 
 destructor TZDecompressionStream.Destroy;
@@ -770,6 +770,8 @@ begin
 end;
 
 function TZDecompressionStream.Read(var buffer; count: Longint): Longint;
+var
+  InflateResult: Integer;
 begin
   FZStream.next_out := @buffer;
   FZStream.avail_out := count;
@@ -795,10 +797,13 @@ begin
       DoProgress;
     end;
 
-    ZDecompressCheck(inflate(FZStream,Z_NO_FLUSH));
+    InflateResult := inflate(FZStream,Z_NO_FLUSH);
+    if InflateResult = Z_STREAM_END then
+      Break;
+    ZDecompressCheck(InflateResult);
   end;
 
-  result := Count;
+  result := count - FZStream.avail_out;
 end;
 
 function TZDecompressionStream.Write(const Buffer; Count: Longint): Longint;

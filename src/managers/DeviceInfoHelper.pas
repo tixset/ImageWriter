@@ -66,6 +66,7 @@ var
   sectorsPerCluster, bytesPerSector, freeClusters, totalClusters: DWORD;
   freeBytes, totalBytes, totalFreeBytes: Int64;
   usedPercent: Integer;
+  LastErr: DWORD;
 begin
   Log('=== Mounted Filesystems ===', 1);
   for i := 1 to Length(DriveLetters) do
@@ -114,8 +115,15 @@ begin
         Log('  Read-only: No', 0);
     end
     else
-      Log('  Drive ' + drive + ': - Unable to get volume information (Error: ' + 
-          IntToStr(GetLastError) + ')', 2);
+    begin
+      LastErr := GetLastError;
+      if LastErr = ERROR_UNRECOGNIZED_VOLUME then
+        Log('Drive ' + drive + ': filesystem is not recognized by Windows ' +
+          '(expected for Linux or other unsupported filesystems)', 1)
+      else
+        Log('Drive ' + drive + ': unable to get volume information (Error: ' +
+          IntToStr(LastErr) + ')', 2);
+    end;
   end;
 
   Log('=================================' + #13#10, 1);

@@ -93,8 +93,10 @@ type
     /// <param name="SMARTAvailable">True if SMARTData contains valid data</param>
     /// <param name="SMARTData">SMART attributes and overall health string</param>
     /// <param name="ActualDiskSize">Physical size from IOCTL; 0 = fall back to Info.Size</param>
+    /// <param name="ValidatePartitions">False when raw validation is delegated to a privileged service</param>
     procedure AnalyzeDiskHealth(DiskNumber: Integer; const Info: TFullDiskInfo;
-      SMARTAvailable: Boolean; const SMARTData: TSMARTData; ActualDiskSize: Int64);
+      SMARTAvailable: Boolean; const SMARTData: TSMARTData; ActualDiskSize: Int64;
+      ValidatePartitions: Boolean = True);
 
     /// <summary>
     /// Return current health status for a device (dhsUnknown if not yet analysed)
@@ -238,7 +240,8 @@ begin
 end;
 
 procedure TDeviceHealthManager.AnalyzeDiskHealth(DiskNumber: Integer; const Info: TFullDiskInfo;
-  SMARTAvailable: Boolean; const SMARTData: TSMARTData; ActualDiskSize: Int64);
+  SMARTAvailable: Boolean; const SMARTData: TSMARTData; ActualDiskSize: Int64;
+  ValidatePartitions: Boolean = True);
 var
   warningCount: Integer;
   criticalCount: Integer;
@@ -394,7 +397,9 @@ begin
 
   // Partition table validation
   Log('Partition Table Diagnostics:');
-  if (DiskNumber >= 0) and (DiskNumber <= 9) then
+  if not ValidatePartitions then
+    Log('  Partition Table: delegated to the privileged service')
+  else if (DiskNumber >= 0) and (DiskNumber <= 9) then
   begin
     DevicePath := '\\.\PhysicalDrive' + IntToStr(DiskNumber);
     DiskSizeForValidation := ActualDiskSize;

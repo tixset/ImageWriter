@@ -26,6 +26,7 @@ type
     FSourceStream: TStream;
     FOwnsStream: Boolean;
     FBuffer: PByte;
+    FInputBuffer: PByte;
     FBufferSize: Integer;
     FBufferPos: Integer;
     FBufferEnd: Integer;
@@ -70,6 +71,7 @@ implementation
 
 const
   BUFFER_SIZE = 65536; // 64 KB buffer
+  INPUT_BUFFER_SIZE = 4096;
   
   // XZ Stream format constants
   XZ_HEADER_MAGIC: array[0..5] of Byte = ($FD, $37, $7A, $58, $5A, $00);
@@ -154,6 +156,7 @@ begin
   FOwnsStream := AOwnsStream;
   FBufferSize := BUFFER_SIZE;
   GetMem(FBuffer, FBufferSize);
+  GetMem(FInputBuffer, INPUT_BUFFER_SIZE);
   FBufferPos := 0;
   FBufferEnd := 0;
   FDecompressor := nil;
@@ -166,6 +169,7 @@ end;
 destructor TXZInputStream.Destroy;
 begin
   FreeDecompressor;
+  FreeMem(FInputBuffer);
   FreeMem(FBuffer);
   if FOwnsStream then
     FSourceStream.Free;
@@ -186,6 +190,11 @@ begin
     
   if not CompareMem(@Header, @XZ_HEADER_MAGIC, 6) then
     raise EXZError.Create('Invalid XZ stream: bad magic bytes');
+
+  // lzma_stream_decoder expects the complete XZ container, including the
+  // six-byte magic that was read only for early validation.
+  if FSourceStream.Seek(-BytesRead, soFromCurrent) < 0 then
+    raise EXZError.Create('Cannot rewind XZ stream after header validation');
     
   FHeaderRead := True;
   
@@ -221,7 +230,6 @@ end;
 
 function TXZInputStream.DecompressChunk: Integer;
 var
-  InBuf: array[0..4095] of Byte;
   BytesRead: Integer;
   Stream: ^lzma_stream;
   ret: lzma_ret;
@@ -242,13 +250,15 @@ begin
     // Read more input if needed
     if Stream^.avail_in = 0 then
     begin
-      BytesRead := FSourceStream.Read(InBuf, SizeOf(InBuf));
+      BytesRead := FSourceStream.Read(FInputBuffer^, INPUT_BUFFER_SIZE);
       if BytesRead = 0 then
       begin
         FFinished := True;
         Break;
       end;
-      Stream^.next_in := @InBuf[0];
+      // Keep input storage alive across calls when the output buffer fills
+      // before liblzma consumes the complete input block.
+      Stream^.next_in := FInputBuffer;
       Stream^.avail_in := BytesRead;
     end;
     
@@ -323,7 +333,6 @@ procedure LoadLzmaDLL;
 var
   DLLPath: string;
   LastError: DWORD;
-  ErrorMsg: array[0..1023] of Char;
 begin
   if LzmaHandle <> 0 then
     Exit;
@@ -348,12 +357,10 @@ begin
   begin
     if LastError = 0 then
       LastError := ERROR_FILE_NOT_FOUND;
-    FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nil, LastError, 0, 
-                  ErrorMsg, Length(ErrorMsg), nil);
     raise EXZError.CreateFmt(
       'Failed to load liblzma.dll from protected location %s.' + #13#10 +
       'Windows Error %d: %s',
-      [DLLPath, LastError, Trim(string(ErrorMsg))]);
+      [DLLPath, LastError, SysErrorMessage(LastError)]);
   end;
     
   @_lzma_stream_decoder := GetProcAddress(LzmaHandle, 'lzma_stream_decoder');

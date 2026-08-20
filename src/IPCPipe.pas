@@ -136,6 +136,8 @@ var
   sa: SECURITY_ATTRIBUTES;
   pSD: PSECURITY_DESCRIPTOR;
   LastErr: DWORD;
+  StartTick: DWORD;
+  PipeMode: DWORD;
   sddl: string;
 begin
   Result := False;
@@ -180,11 +182,13 @@ begin
   FPipeHandle := CreateNamedPipe(
     PChar(FPipeName),
     PIPE_ACCESS_DUPLEX,
-    PIPE_TYPE_MESSAGE or PIPE_READMODE_MESSAGE or PIPE_WAIT,
+    // PIPE_NOWAIT keeps ConnectNamedPipe interruptible without requiring all
+    // subsequent reads/writes to use OVERLAPPED structures.
+    PIPE_TYPE_MESSAGE or PIPE_READMODE_MESSAGE or PIPE_NOWAIT,
     1, // Only one instance
     PIPE_BUFFER_SIZE,
     PIPE_BUFFER_SIZE,
-    TimeoutMS,
+    0,
     @sa
   );
 
@@ -201,16 +205,43 @@ begin
   if pSD <> nil then
     LocalFree(HLOCAL(pSD));
 
-  Result := ConnectNamedPipe(FPipeHandle, nil);
-  if not Result then
+  StartTick := GetTickCount;
+  repeat
+    Result := ConnectNamedPipe(FPipeHandle, nil);
+    if Result then
+      Break;
+
+    LastErr := GetLastError;
+    if LastErr = ERROR_PIPE_CONNECTED then
+    begin
+      Result := True;
+      Break;
+    end;
+
+    if LastErr <> ERROR_PIPE_LISTENING then
+    begin
+      OutputDebugString(PChar('[IPCPipe] ConnectNamedPipe failed: ' +
+        SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')'));
+      Exit;
+    end;
+
+    if (TimeoutMS <> INFINITE) and
+      (GetTickCount - StartTick >= TimeoutMS) then
+      Exit;
+
+    Sleep(10);
+  until False;
+
+  // Return to blocking message mode for the existing synchronous protocol.
+  PipeMode := PIPE_READMODE_MESSAGE or PIPE_WAIT;
+  if not SetNamedPipeHandleState(FPipeHandle, PipeMode, nil, nil) then
   begin
     LastErr := GetLastError;
-    // ERROR_PIPE_CONNECTED means client connected before ConnectNamedPipe was called
-    if LastErr = ERROR_PIPE_CONNECTED then
-      Result := True
-    else
-      OutputDebugString(PChar('[IPCPipe] ConnectNamedPipe failed: ' + SysErrorMessage(LastErr)
-        + ' (' + IntToStr(LastErr) + ')'));
+    OutputDebugString(PChar('[IPCPipe] SetNamedPipeHandleState failed: ' +
+      SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')'));
+    Disconnect;
+    Result := False;
+    Exit;
   end;
 
   FConnected := Result;
@@ -294,17 +325,25 @@ begin
   // Write header
   if not WriteFile(FPipeHandle, Header, SizeOf(Header), BytesWritten, nil) or
     (BytesWritten <> SizeOf(Header)) then
+  begin
+    FConnected := False;
     Exit;
+  end;
 
   // Write data if any
   if Header.DataSize > 0 then
   begin
     if not WriteFile(FPipeHandle, DataBytes[0], Header.DataSize, BytesWritten, nil) or
       (BytesWritten <> DWORD(Header.DataSize)) then
+    begin
+      FConnected := False;
       Exit;
+    end;
   end;
 
-  FlushFileBuffers(FPipeHandle);
+  // WriteFile is sufficient for message-mode pipes. FlushFileBuffers would wait
+  // until the peer consumes the message and can deadlock during authentication
+  // when both sides send before reading.
   Result := True;
 end;
 
@@ -504,17 +543,24 @@ begin
   // Write header
   if not WriteFile(FPipeHandle, Header, SizeOf(Header), BytesWritten, nil) or
     (BytesWritten <> SizeOf(Header)) then
+  begin
+    FConnected := False;
     Exit;
+  end;
 
   // Write data if any
   if Header.DataSize > 0 then
   begin
     if not WriteFile(FPipeHandle, DataBytes[0], Header.DataSize, BytesWritten, nil) or
       (BytesWritten <> DWORD(Header.DataSize)) then
+    begin
+      FConnected := False;
       Exit;
+    end;
   end;
 
-  FlushFileBuffers(FPipeHandle);
+  // Do not call FlushFileBuffers here: it waits for the server to consume the
+  // message and can deadlock against a simultaneous server-side error response.
   Result := True;
 end;
 
@@ -536,7 +582,10 @@ begin
   begin
     // Non-blocking: return immediately if no data
     if not PeekNamedPipe(FPipeHandle, nil, 0, nil, @Available, nil) then
+    begin
+      FConnected := False;
       Exit;
+    end;
     if Available = 0 then
       Exit;
   end
@@ -546,7 +595,10 @@ begin
     StartTick := GetTickCount;
     repeat
       if not PeekNamedPipe(FPipeHandle, nil, 0, nil, @Available, nil) then
+      begin
+        FConnected := False;
         Exit; // pipe error
+      end;
       if Available > 0 then
         Break;
       if GetTickCount - StartTick >= TimeoutMS then
@@ -557,10 +609,16 @@ begin
 
   // Read header
   if not ReadFile(FPipeHandle, Header, SizeOf(Header), BytesRead, nil) then
+  begin
+    FConnected := False;
     Exit;
+  end;
 
   if BytesRead <> SizeOf(Header) then
+  begin
+    FConnected := False;
     Exit;
+  end;
 
   if not IsValidHeader(Header) then
   begin
@@ -574,10 +632,16 @@ begin
   begin
     SetLength(DataBytes, Header.DataSize);
     if not ReadFile(FPipeHandle, DataBytes[0], Header.DataSize, BytesRead, nil) then
+    begin
+      FConnected := False;
       Exit;
+    end;
       
     if BytesRead <> DWORD(Header.DataSize) then
+    begin
+      FConnected := False;
       Exit;
+    end;
       
     SetLength(Data, Header.DataSize div SizeOf(Char));
     Move(DataBytes[0], Data[1], Header.DataSize);

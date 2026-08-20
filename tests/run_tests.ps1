@@ -56,8 +56,8 @@ if ($removableDevices.Count -gt 0) {
 }
 Write-Host ""
 
-# Test 2: Verify fixed disk protection
-Write-Host "[TEST] Verifying fixed disk protection..." -ForegroundColor Cyan
+# Test 2: Inventory fixed disks (this does not exercise product protection)
+Write-Host "[TEST] Inventorying fixed disks..." -ForegroundColor Cyan
 $test2Start = Get-Date
 $fixedDisks = Get-WmiObject Win32_DiskDrive | Where-Object { 
     $_.MediaType -match "Fixed" 
@@ -65,9 +65,9 @@ $fixedDisks = Get-WmiObject Win32_DiskDrive | Where-Object {
 
 $test2Duration = ((Get-Date) - $test2Start).TotalMilliseconds
 $test2 = [TestResult]@{
-    TestName = "FixedDiskProtection"
+    TestName = "FixedDiskInventory"
     Passed = $fixedDisks.Count -gt 0
-    Message = "Detected $($fixedDisks.Count) fixed disk(s) - they are PROTECTED"
+    Message = "Detected $($fixedDisks.Count) fixed disk(s); no write protection test was performed"
     Duration = $test2Duration
 }
 $testResults += $test2
@@ -75,7 +75,7 @@ $testResults += $test2
 Write-Host "  [PASS] $($test2.Message)" -ForegroundColor Green
 if ($Verbose) {
     foreach ($disk in $fixedDisks) {
-        Write-Host "    - PROTECTED: $($disk.Model) ($('{0:N2}' -f ($disk.Size / 1GB)) GB)" -ForegroundColor Gray
+        Write-Host "    - FIXED: $($disk.Model) ($('{0:N2}' -f ($disk.Size / 1GB)) GB)" -ForegroundColor Gray
     }
 }
 Write-Host ""
@@ -83,7 +83,7 @@ Write-Host ""
 # Test 3: Check ZLib DLL
 Write-Host "[TEST] Checking ZLib library..." -ForegroundColor Cyan
 $test3Start = Get-Date
-$zlibPath = Join-Path $PSScriptRoot "..\lib\zlib1.dll"
+$zlibPath = Join-Path $PSScriptRoot "..\resources\zlib1.dll"
 $zlibExists = Test-Path $zlibPath
 
 $test3Duration = ((Get-Date) - $test3Start).TotalMilliseconds

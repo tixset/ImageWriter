@@ -43,7 +43,8 @@ ImageWriter/
 ├── resources/                # Manifests, icons, RC/RES files
 ├── lib/HtmlViewer/           # Required Git submodule
 ├── tests/                    # DUnit and PowerShell test sources
-└── docs/                     # User and technical documentation
+├── docs/                     # User and technical documentation
+└── reports/                  # Dated audit snapshots
 ```
 
 ## Pull requests

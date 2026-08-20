@@ -35,8 +35,7 @@ type
   /// Centralized logging system for ImageWriter
   /// </summary>
   /// <remarks>
-  /// Thread-safe logging with file output, callbacks, and log rotation.
-  /// Supports filtering by log level and automatic file size management.
+  /// Logging with optional file output and callbacks.
   /// </remarks>
   TLogUtils = class
   public
@@ -65,8 +64,7 @@ type
     /// <param name="Message">Log message text</param>
     /// <param name="Level">Severity level of the message</param>
     /// <remarks>
-    /// Messages below MinimumLogLevel are filtered out.
-    /// Triggers log rotation if file size exceeds MaxLogFileSize.
+    /// Sends the message to the configured callback and optional file.
     /// </remarks>
     class procedure Log(const Message: string; Level: TLogLevel);
     

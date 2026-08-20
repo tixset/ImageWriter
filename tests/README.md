@@ -59,6 +59,11 @@ From PowerShell in `tests/`:
 
 Read each script before enabling archive, GUI, or device-dependent switches. `Test-Integration.ps1` is the current filename; `IntegrationTests.ps1` does not exist.
 
+`run_tests.ps1` inventories removable and fixed disks but does not attempt a
+destructive write and therefore does not prove the application's fixed/system-disk
+protection. Its compression-library check validates the tracked payload under
+`resources/`, not a legacy copy under `lib/`.
+
 Where a licensed Delphi 12 command-line compiler is available, `run_tests.bat` attempts to compile the DUnit runner. Until `IPCIntegrationTests.pas` is repaired, a full run is expected to fail at compilation; do not report it as passing.
 
 ## Reporting results

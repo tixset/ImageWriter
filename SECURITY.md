@@ -24,9 +24,11 @@ ImageWriter performs intentionally destructive raw-disk operations. The GUI conf
 
 For ImageWriter Pro:
 
-- the service runs as `LocalSystem` from `%ProgramFiles%\ImageWriter\ImageWriterSvc.exe`;
+- the service runs as `LocalSystem` from the protected Win32 Program Files directory
+  (`%ProgramFiles(x86)%\ImageWriter\ImageWriterSvc.exe` on 64-bit Windows);
 - the service pipe grants full access only to `SYSTEM`/administrators and read/write access to authenticated medium-integrity users;
-- before accepting commands, the service verifies that the connected process is `%ProgramFiles%\ImageWriter\ImageWriterPro.exe`;
+- before accepting commands, the service verifies that the connected process is
+  the installed `ImageWriterPro.exe` in that protected directory;
 - the protected installation directory is writable only by `SYSTEM` and administrators;
 - the privileged command handler independently rejects the Windows system disk and disks that Windows cannot identify as removable media or USB;
 - invalid security descriptors, disk classification failures, and client-inspection failures are handled fail-closed;
@@ -38,14 +40,20 @@ The short-lived elevated worker also verifies that its pipe client runs from the
 ## User guidance
 
 - Upgrade older service installations by running ImageWriter Pro 2.3.0 installation as administrator.
-- Start the Pro GUI from `%ProgramFiles%\ImageWriter\ImageWriterPro.exe` after installation.
+- Start the Pro GUI from the shortcut created by `install.bat` after installation.
 - Verify downloaded image checksums with an independent trusted tool.
 - Back up important data and confirm the physical target, capacity, model, and serial number.
 - Use only trusted images and keep Windows and ImageWriter updated.
 - Do not rely on the current CLI hash or post-write verification paths; their known correctness issues are listed in `CHANGELOG.md`.
 
+## Known non-P0 limitations
+
+The dated audit reports under `reports/` are historical snapshots. Archive stream
+ownership was corrected after the 2.3.0 audit. CLI verification/hashing and the
+malformed DUnit IPC test unit remain unresolved and are not security guarantees.
+
 ## Disclosure
 
 Validated issues are disclosed after a fix is available and users have had a reasonable opportunity to update. Researchers are credited unless they request anonymity.
 
-**Last updated:** 19 August 2026
+**Last updated:** 20 August 2026

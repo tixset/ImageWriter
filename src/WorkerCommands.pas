@@ -29,18 +29,108 @@ procedure ProcessPersistentCommands(Pipe: TIPCPipeServer);
 implementation
 
 uses
-  WinIOCTL, volume, BinFile, Native;
+  WinIOCTL, volume, BinFile, Native, PartitionAnalyzer, LogUtils;
 
 type
   // Groups per-connection handle state together.
   // Serves one connection at a time (nMaxInstances=1), so a single record is sufficient.
   TWorkerContext = record
     DeviceHandle: THandle; // Opened by OPENDEVICE/OPENDEVICEREAD, closed by CLOSEDEVICE
-    LockHandle: THandle;   // Kept open to maintain FSCTL_LOCK_VOLUME across IPC commands
+    // One lock handle per drive letter. A physical disk can expose several
+    // mounted volumes and every lock must stay open until the write finishes.
+    VolumeLockHandles: array[0..25] of THandle;
+  end;
+
+  TPartitionLogCollector = class
+  private
+    FLines: TStringList;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure HandleLog(S: string; Level: TLogLevel = llInfo);
+    function Text: string;
   end;
 
 var
-  GWorkerCtx: TWorkerContext = (DeviceHandle: INVALID_HANDLE_VALUE; LockHandle: INVALID_HANDLE_VALUE);
+  GWorkerCtx: TWorkerContext;
+
+procedure InitializeWorkerContext;
+var
+  I: Integer;
+begin
+  GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+  for I := Low(GWorkerCtx.VolumeLockHandles) to High(GWorkerCtx.VolumeLockHandles) do
+    GWorkerCtx.VolumeLockHandles[I] := INVALID_HANDLE_VALUE;
+end;
+
+procedure CloseWorkerContextHandles;
+var
+  BytesReturned: DWORD;
+  I: Integer;
+begin
+  if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+  begin
+    CloseHandle(GWorkerCtx.DeviceHandle);
+    GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+  end;
+
+  for I := Low(GWorkerCtx.VolumeLockHandles) to High(GWorkerCtx.VolumeLockHandles) do
+    if GWorkerCtx.VolumeLockHandles[I] <> INVALID_HANDLE_VALUE then
+    begin
+      DeviceIoControl(GWorkerCtx.VolumeLockHandles[I], FSCTL_UNLOCK_VOLUME,
+        nil, 0, nil, 0, BytesReturned, nil);
+      CloseHandle(GWorkerCtx.VolumeLockHandles[I]);
+      GWorkerCtx.VolumeLockHandles[I] := INVALID_HANDLE_VALUE;
+    end;
+end;
+
+constructor TPartitionLogCollector.Create;
+begin
+  inherited Create;
+  FLines := TStringList.Create;
+end;
+
+destructor TPartitionLogCollector.Destroy;
+begin
+  FLines.Free;
+  inherited Destroy;
+end;
+
+procedure TPartitionLogCollector.HandleLog(S: string; Level: TLogLevel = llInfo);
+var
+  I: Integer;
+  LevelCode, Prefix: string;
+  MessageLines: TStringList;
+begin
+  case Level of
+    llDebug:   LevelCode := 'D';
+    llWarning: LevelCode := 'W';
+    llError:   LevelCode := 'E';
+  else
+    LevelCode := 'I';
+  end;
+  Prefix := 'IWLOG:' + LevelCode + '|';
+
+  if S = '' then
+  begin
+    FLines.Add(Prefix);
+    Exit;
+  end;
+
+  MessageLines := TStringList.Create;
+  try
+    MessageLines.Text := S;
+    for I := 0 to MessageLines.Count - 1 do
+      FLines.Add(Prefix + MessageLines[I]);
+  finally
+    MessageLines.Free;
+  end;
+end;
+
+function TPartitionLogCollector.Text: string;
+begin
+  Result := FLines.Text;
+end;
 
 // Validate that a device path is a safe physical device path.
 // Both \\.\PhysicalDriveN and \\?\PhysicalDriveN forms (N = 0..99) are accepted.
@@ -217,21 +307,28 @@ begin
 end;
 
 // Lock volume with elevated privileges
-// The handle is kept open (stored in GWorkerCtx.LockHandle) because FSCTL_LOCK_VOLUME
-// releases the lock as soon as the handle is closed.
+// Each handle is kept open in GWorkerCtx.VolumeLockHandles because
+// FSCTL_LOCK_VOLUME releases that volume's lock as soon as its handle is closed.
 function LockVolumeWorker(const VolumePath: string): Boolean;
 var
+  LockIndex: Integer;
   VolumeHandle: THandle;
   BytesReturned: DWORD;
   Retries: Integer;
 begin
   Result := False;
+  if not IsValidVolumePath(VolumePath) then
+    Exit;
+  LockIndex := Ord(UpCase(VolumePath[5])) - Ord('A');
 
-  // Release any previously held lock
-  if GWorkerCtx.LockHandle <> INVALID_HANDLE_VALUE then
+  // Replace only a stale lock for this same volume. Locks belonging to other
+  // letters on the physical disk must remain open.
+  if GWorkerCtx.VolumeLockHandles[LockIndex] <> INVALID_HANDLE_VALUE then
   begin
-    CloseHandle(GWorkerCtx.LockHandle);
-    GWorkerCtx.LockHandle := INVALID_HANDLE_VALUE;
+    DeviceIoControl(GWorkerCtx.VolumeLockHandles[LockIndex], FSCTL_UNLOCK_VOLUME,
+      nil, 0, nil, 0, BytesReturned, nil);
+    CloseHandle(GWorkerCtx.VolumeLockHandles[LockIndex]);
+    GWorkerCtx.VolumeLockHandles[LockIndex] := INVALID_HANDLE_VALUE;
   end;
 
   // Open volume with admin rights
@@ -247,7 +344,7 @@ begin
   begin
     if DeviceIoControl(VolumeHandle, FSCTL_LOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil) then
     begin
-      GWorkerCtx.LockHandle := VolumeHandle;  // Keep open to maintain the lock
+      GWorkerCtx.VolumeLockHandles[LockIndex] := VolumeHandle;
       Result := True;
       Exit;
     end;
@@ -263,17 +360,22 @@ end;
 function UnlockVolumeWorker(const VolumePath: string): Boolean;
 var
   BytesReturned: DWORD;
+  LockIndex: Integer;
 begin
   Result := False;
+  if not IsValidVolumePath(VolumePath) then
+    Exit;
+  LockIndex := Ord(UpCase(VolumePath[5])) - Ord('A');
 
-  if GWorkerCtx.LockHandle = INVALID_HANDLE_VALUE then
+  if GWorkerCtx.VolumeLockHandles[LockIndex] = INVALID_HANDLE_VALUE then
     Exit;
 
   try
-    Result := DeviceIoControl(GWorkerCtx.LockHandle, FSCTL_UNLOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
+    Result := DeviceIoControl(GWorkerCtx.VolumeLockHandles[LockIndex],
+      FSCTL_UNLOCK_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
   finally
-    CloseHandle(GWorkerCtx.LockHandle);
-    GWorkerCtx.LockHandle := INVALID_HANDLE_VALUE;
+    CloseHandle(GWorkerCtx.VolumeLockHandles[LockIndex]);
+    GWorkerCtx.VolumeLockHandles[LockIndex] := INVALID_HANDLE_VALUE;
   end;
 end;
 
@@ -283,11 +385,16 @@ end;
 function DismountVolumeWorker(const VolumePath: string): Boolean;
 var
   BytesReturned: DWORD;
+  LockIndex: Integer;
 begin
   Result := False;
-  if GWorkerCtx.LockHandle = INVALID_HANDLE_VALUE then
+  if not IsValidVolumePath(VolumePath) then
     Exit;
-  Result := DeviceIoControl(GWorkerCtx.LockHandle, FSCTL_DISMOUNT_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
+  LockIndex := Ord(UpCase(VolumePath[5])) - Ord('A');
+  if GWorkerCtx.VolumeLockHandles[LockIndex] = INVALID_HANDLE_VALUE then
+    Exit;
+  Result := DeviceIoControl(GWorkerCtx.VolumeLockHandles[LockIndex],
+    FSCTL_DISMOUNT_VOLUME, nil, 0, nil, 0, BytesReturned, nil);
 end;
 
 // Get disk size
@@ -435,121 +542,29 @@ begin
   end;
 end;
 
-// Read partitions information
+// Run the same MBR/GPT/filesystem-aware analyzer used by the standard GUI,
+// while keeping physical-device access inside the privileged worker/service.
 function GetPartitionsInfo(const DevicePath: string; DiskSize: Int64): string;
-type
-  TMBRPartitionEntry = packed record
-    BootIndicator: Byte;
-    StartHead: Byte;
-    StartSector: Byte;
-    StartCylinder: Byte;
-    PartitionType: Byte;
-    EndHead: Byte;
-    EndSector: Byte;
-    EndCylinder: Byte;
-    StartLBA: DWORD;
-    SizeInSectors: DWORD;
-  end;
-  
-  TMBRSector = packed record
-    BootCode: array[0..445] of Byte;
-    Partitions: array[0..3] of TMBRPartitionEntry;
-    Signature: Word;
-  end;
-  
 var
-  Result_: TStringList;
-  MBR: TMBRSector;
-  i, validParts: Integer;
-  PartStart, PartSize: Int64;
-  UsedSpace: Int64;
-  unallocatedSpace: Int64;
-  unallocatedPercent: Integer;
-  DeviceFile: TBinFile;
-  BytesRead: Integer;
+  Analyzer: TPartitionAnalyzer;
+  Collector: TPartitionLogCollector;
 begin
-  Result := '';
-  Result_ := TStringList.Create;
+  Collector := TPartitionLogCollector.Create;
   try
-    Result_.Add('=== Partition Table Analysis ===');
-    
-    // Open device
-    DeviceFile := TWinBinFile.Create(DevicePath);
     try
-      if not DeviceFile.Open then
-      begin
-        Result_.Add('ERROR: Cannot open device');
-        Result := Result_.Text;
-        Exit;
+      Analyzer := TPartitionAnalyzer.Create(Collector.HandleLog);
+      try
+        Analyzer.ShowAllPartitions(DevicePath, DiskSize);
+        Result := Collector.Text;
+      finally
+        Analyzer.Free;
       end;
-      
-      // Read MBR
-      DeviceFile.Seek(0);
-      FillChar(MBR, SizeOf(MBR), 0);
-      BytesRead := DeviceFile.Read(MBR, SizeOf(MBR));
-      
-      if BytesRead <> SizeOf(MBR) then
-      begin
-        Result_.Add('ERROR: Failed to read MBR sector');
-        Result := Result_.Text;
-        Exit;
-      end;
-      
-      // Check MBR signature
-      if MBR.Signature <> $AA55 then
-      begin
-        Result_.Add('Invalid MBR signature');
-        Result := Result_.Text;
-        Exit;
-      end;
-      
-      // Analyze partitions
-      Result_.Add('');
-      Result_.Add('MBR Partitions:');
-      validParts := 0;
-      UsedSpace := 0;
-      
-      for i := 0 to 3 do
-      begin
-        if MBR.Partitions[i].PartitionType <> 0 then
-        begin
-          Inc(validParts);
-          PartStart := Int64(MBR.Partitions[i].StartLBA) * 512;
-          PartSize := Int64(MBR.Partitions[i].SizeInSectors) * 512;
-          UsedSpace := UsedSpace + PartSize;
-          
-          Result_.Add(Format('  Partition %d: Type=0x%02X, Start=%d MB, Size=%d MB',
-            [i + 1, MBR.Partitions[i].PartitionType, 
-             PartStart div (1024*1024), PartSize div (1024*1024)]));
-        end;
-      end;
-      
-      if validParts = 0 then
-        Result_.Add('  No partitions found')
-      else
-      begin
-        Result_.Add('');
-        Result_.Add(Format('Total partitions: %d', [validParts]));
-        
-        // Calculate unallocated space
-        if DiskSize > UsedSpace then
-        begin
-          unallocatedSpace := DiskSize - UsedSpace;
-          unallocatedPercent := Round((unallocatedSpace / DiskSize) * 100);
-          Result_.Add(Format('Unallocated space: %d MB (%d%% of disk)',
-            [unallocatedSpace div (1024*1024), unallocatedPercent]));
-        end
-        else
-          Result_.Add('Unallocated space: None');
-      end;
-      
-    finally
-      DeviceFile.Free;
+    except
+      on E: Exception do
+        Result := 'ERROR: Partition analysis failed: ' + E.Message;
     end;
-    
-    Result := Result_.Text;
   finally
-    Result_.Free;
+    Collector.Free;
   end;
 end;
 
@@ -621,7 +636,9 @@ begin
                 begin
                   DiskPath := Params[1];
                   DiskSize := StrToInt64Def(Params[2], 0);
-                  if DiskSize > 0 then
+                  if not IsValidDevicePath(DiskPath) then
+                    Response := 'ERROR: Invalid physical device path'
+                  else if DiskSize > 0 then
                     Response := GetPartitionsInfo(DiskPath, DiskSize)
                   else
                     Response := 'ERROR: Invalid disk size';
@@ -635,8 +652,13 @@ begin
                 if Params.Count >= 2 then
                 begin
                   DiskPath := Params[1];
-                  DiskSize := GetPhysicalDiskSizeWorker(DiskPath);
-                  Response := IntToStr(DiskSize);
+                  if not IsValidDevicePath(DiskPath) then
+                    Response := 'ERROR: Invalid physical device path'
+                  else
+                  begin
+                    DiskSize := GetPhysicalDiskSizeWorker(DiskPath);
+                    Response := IntToStr(DiskSize);
+                  end;
                 end
                 else
                   Response := 'ERROR: Missing device path';
@@ -916,7 +938,14 @@ begin
     end;
   finally
     Params.Free;
+    CloseWorkerContextHandles;
   end;
 end;
+
+initialization
+  InitializeWorkerContext;
+
+finalization
+  CloseWorkerContextHandles;
 
 end.

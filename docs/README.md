@@ -14,7 +14,16 @@ ImageWriter targets Win32 on Windows 7 or later. Writing raw disks is destructiv
 
 ## Installing ImageWriter Pro service
 
-Place freshly built `ImageWriterPro.exe` and `ImageWriterSvc.exe` together, then run as administrator:
+Place `install.bat`, freshly built `ImageWriterPro.exe`, and `ImageWriterSvc.exe`
+together, then run:
+
+```cmd
+install.bat
+```
+
+The script requests administrator privileges, performs the protected installation,
+verifies that `ImageWriterProSvc` is running, and creates all-users Desktop and
+Start Menu shortcuts. For a service-only/manual installation, run as administrator:
 
 ```cmd
 ImageWriterPro.exe --install
@@ -22,12 +31,16 @@ ImageWriterPro.exe --install
 
 The installer:
 
-1. creates protected `%ProgramFiles%\ImageWriter\` and `%ProgramData%\ImageWriter\Libraries\` directories;
+1. creates protected Win32 Program Files and `%ProgramData%\ImageWriter\Libraries\` directories;
 2. atomically installs the Pro GUI, service, and embedded compression DLLs;
 3. registers a quoted service path and restricted service ACL;
 4. starts `ImageWriterProSvc`.
 
-After installation, start `%ProgramFiles%\ImageWriter\ImageWriterPro.exe`. The service authenticates this exact protected client path. If the service is unavailable, the Pro write path stops and asks for installation; it does not silently fall back to a legacy elevated worker.
+On 64-bit Windows the Win32 application is installed under `%ProgramFiles(x86)%\ImageWriter\`;
+on 32-bit Windows it uses `%ProgramFiles%\ImageWriter\`. Start the installed shortcut.
+The service authenticates this exact protected client path. If the service is unavailable,
+the Pro write path stops and asks for installation; it does not silently fall back to a
+legacy elevated worker.
 
 Remove the service with:
 
@@ -65,7 +78,13 @@ There is no `ipcControl` message type. Block size is not fixed at 4 KiB.
 4. Confirm the destructive operation.
 5. Review the log and resulting status.
 
-Supported areas include raw images, archive input/output paths, MBR/GPT inspection, device health/SMART information, network sources in Pro, progress reporting, themes, and settings persistence. Format-specific behavior depends on the corresponding embedded compression library or external 7-Zip where required.
+Supported areas include raw images, archive input/output paths, MBR/GPT inspection,
+device health information, network sources in Pro, progress reporting, themes, and
+settings persistence. The elevated Standard GUI can perform raw SMART checks. The
+normally non-elevated Pro GUI currently uses WMI health classification; its service
+supplies privileged disk and partition information but does not expose SMART data.
+Format-specific behavior depends on the corresponding embedded compression library
+or external 7-Zip where required.
 
 ## CLI status
 
@@ -102,6 +121,7 @@ Build `ImageWriter.dproj`, `ImageWriterPro.dproj`, then `ImageWriterSvc.dproj` i
 
 ```text
 ImageWriter/
+├── install.bat                   # Complete elevated Pro installation
 ├── ImageWriter.dpr/.dproj       # Standard GUI
 ├── ImageWriterPro.dpr/.dproj    # Pro GUI
 ├── ImageWriterSvc.dpr/.dproj    # Windows service
@@ -118,6 +138,7 @@ ImageWriter/
 ├── lib/HtmlViewer/              # Required Git submodule
 ├── tests/                       # DUnit and PowerShell test sources
 ├── docs/                        # Current guides and technical notes
+├── reports/                     # Dated audit snapshots
 └── .github/workflows/           # Structural checks, not a Delphi build pipeline
 ```
 
@@ -130,8 +151,10 @@ The repository contains test sources, but the complete DUnit runner currently fa
 ## Configuration and data locations
 
 - user settings: `%LOCALAPPDATA%\ImageWriter\ImageWriter.ini`;
+- application logs: `%LOCALAPPDATA%\ImageWriter\Logs\`;
 - protected compression DLLs: `%ProgramData%\ImageWriter\Libraries\`;
-- protected Pro GUI/service installation: `%ProgramFiles%\ImageWriter\`.
+- protected Pro GUI/service installation: `%ProgramFiles(x86)%\ImageWriter\` on
+  64-bit Windows, `%ProgramFiles%\ImageWriter\` on 32-bit Windows.
 
 Settings are data, not executable code. Compression DLLs are deliberately not loaded from the user profile.
 
@@ -141,3 +164,4 @@ Settings are data, not executable code. Compression DLLs are deliberately not lo
 - [Device health details](DEVICE_HEALTH_FEATURES.md)
 - [Contribution guide](../CONTRIBUTING.md)
 - [Release history](../CHANGELOG.md)
+- [Security and documentation audits](../reports/)

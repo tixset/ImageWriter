@@ -26,6 +26,7 @@ type
     FSourceStream: TStream;
     FOwnsStream: Boolean;
     FBuffer: PByte;
+    FInputBuffer: PByte;
     FBufferSize: Integer;
     FBufferPos: Integer;
     FBufferEnd: Integer;
@@ -70,6 +71,7 @@ implementation
 
 const
   BUFFER_SIZE = 65536; // 64 KB buffer
+  INPUT_BUFFER_SIZE = 4096;
   
   // BZIP2 Stream format constants
   BZ2_HEADER_MAGIC: array[0..2] of Byte = ($42, $5A, $68); // 'BZh'
@@ -133,6 +135,7 @@ begin
   FOwnsStream := AOwnsStream;
   FBufferSize := BUFFER_SIZE;
   GetMem(FBuffer, FBufferSize);
+  GetMem(FInputBuffer, INPUT_BUFFER_SIZE);
   FBufferPos := 0;
   FBufferEnd := 0;
   FDecompressor := nil;
@@ -145,6 +148,7 @@ end;
 destructor TBZip2InputStream.Destroy;
 begin
   FreeDecompressor;
+  FreeMem(FInputBuffer);
   FreeMem(FBuffer);
   if FOwnsStream then
     FSourceStream.Free;
@@ -169,6 +173,11 @@ begin
   // Header[3] contains block size (1-9)
   if not (Chr(Header[3]) in ['1'..'9']) then
     raise EBZip2Error.Create('Invalid BZIP2 stream: invalid block size');
+
+  // BZ2_bzDecompress expects the complete stream, including the BZhN header
+  // that was read only for validation.
+  if FSourceStream.Seek(-BytesRead, soFromCurrent) < 0 then
+    raise EBZip2Error.Create('Cannot rewind BZIP2 stream after header validation');
     
   FHeaderRead := True;
   
@@ -205,7 +214,6 @@ end;
 
 function TBZip2InputStream.DecompressChunk: Integer;
 var
-  InBuf: array[0..4095] of Byte;
   BytesRead: Integer;
   Stream: ^bz_stream;
   ret: Integer;
@@ -226,13 +234,15 @@ begin
     // Read more input if needed
     if Stream^.avail_in = 0 then
     begin
-      BytesRead := FSourceStream.Read(InBuf, SizeOf(InBuf));
+      BytesRead := FSourceStream.Read(FInputBuffer^, INPUT_BUFFER_SIZE);
       if BytesRead = 0 then
       begin
         FFinished := True;
         Break;
       end;
-      Stream^.next_in := @InBuf[0];
+      // Keep input storage alive across calls when the output buffer fills
+      // before libbz2 consumes the complete input block.
+      Stream^.next_in := PChar(FInputBuffer);
       Stream^.avail_in := BytesRead;
     end;
     
@@ -307,7 +317,6 @@ procedure LoadBZip2DLL;
 var
   DLLPath: string;
   LastError: DWORD;
-  ErrorMsg: array[0..1023] of Char;
 begin
   if BZip2Handle <> 0 then
     Exit;
@@ -332,12 +341,10 @@ begin
   begin
     if LastError = 0 then
       LastError := ERROR_FILE_NOT_FOUND;
-    FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nil, LastError, 0, 
-                  ErrorMsg, Length(ErrorMsg), nil);
     raise EBZip2Error.CreateFmt(
       'Failed to load libbz2.dll from protected location %s.' + #13#10 +
       'Windows Error %d: %s',
-      [DLLPath, LastError, Trim(string(ErrorMsg))]);
+      [DLLPath, LastError, SysErrorMessage(LastError)]);
   end;
     
   @_BZ2_bzDecompressInit := GetProcAddress(BZip2Handle, 'BZ2_bzDecompressInit');
