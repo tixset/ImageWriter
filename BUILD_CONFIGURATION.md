@@ -88,6 +88,12 @@ ACLs, registers a quoted service path, and starts `ImageWriterProSvc`. Restart t
 GUI from the shortcut created by `install.bat`; the service rejects clients from
 other executable paths.
 
+The same installation command stops `ShellHWDetection` and sets its startup type
+to `Disabled` to suppress Windows format prompts for Linux partitions. This is a
+persistent system-wide AutoPlay change and is not automatically reverted by
+`--uninstall`. Restoration commands and side effects are documented in
+`docs/README.md` and `docs/README.ru.md`.
+
 Remove the service with:
 
 ```cmd

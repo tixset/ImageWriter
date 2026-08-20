@@ -35,6 +35,11 @@ For ImageWriter Pro:
 - IPC payloads and read-block allocations have explicit upper bounds;
 - compression DLLs load only by absolute path from the protected `%ProgramData%\ImageWriter\Libraries\` directory.
 
+The installer also disables the Windows `ShellHWDetection` service system-wide to
+suppress AutoPlay format prompts for Linux partitions. This is an intentional
+availability/usability trade-off rather than a security boundary: Windows AutoPlay
+remains disabled until an administrator explicitly restores the service.
+
 The short-lived elevated worker also verifies that its pipe client runs from the same executable path.
 
 ## User guidance

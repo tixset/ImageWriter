@@ -144,6 +144,12 @@ This performs the protected installation, verifies the service, and creates
 all-users Desktop and Start Menu shortcuts. Keep `install.bat`,
 `ImageWriterPro.exe`, and `ImageWriterSvc.exe` together when running it.
 
+Installation also stops and disables the Windows `ShellHWDetection` service to
+suppress AutoPlay format prompts for Linux partitions. This is a system-wide,
+persistent change that disables Windows AutoPlay/AutoRun detection. See the
+[user guide](docs/README.md#shell-hardware-detection-and-format-prompts) for the
+effect and restoration commands.
+
 For manual service-only setup:
 ```cmd
 ImageWriterPro.exe --install

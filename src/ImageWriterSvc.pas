@@ -129,6 +129,99 @@ begin
   end;
 end;
 
+// Disable Windows Shell Hardware Detection so AutoPlay does not repeatedly
+// offer to format Linux partitions when removable media is attached.
+function DisableShellHardwareDetection(SCManager: SC_HANDLE;
+  out ErrorMessage: string): Boolean;
+const
+  SHELL_HW_SERVICE_NAME = 'ShellHWDetection';
+  STOP_TIMEOUT_MS = 30000;
+var
+  ServiceHandle: SC_HANDLE;
+  Status: SERVICE_STATUS;
+  LastErr: DWORD;
+  StopStartedAt: DWORD;
+begin
+  Result := False;
+  ErrorMessage := '';
+  FillChar(Status, SizeOf(Status), 0);
+
+  ServiceHandle := OpenService(SCManager, PChar(SHELL_HW_SERVICE_NAME),
+    SERVICE_CHANGE_CONFIG or SERVICE_STOP or SERVICE_QUERY_STATUS);
+  if ServiceHandle = 0 then
+  begin
+    LastErr := GetLastError;
+    if LastErr = ERROR_SERVICE_DOES_NOT_EXIST then
+    begin
+      // Server Core and customized Windows images may omit this service.
+      Result := True;
+      Exit;
+    end;
+    ErrorMessage := 'Cannot open Shell Hardware Detection service: ' +
+      SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')';
+    Exit;
+  end;
+
+  try
+    if not ServiceChangeConfig(ServiceHandle, SERVICE_NO_CHANGE,
+      SERVICE_DISABLED, SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil) then
+    begin
+      LastErr := GetLastError;
+      ErrorMessage := 'Cannot disable Shell Hardware Detection autostart: ' +
+        SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')';
+      Exit;
+    end;
+
+    if not QueryServiceStatus(ServiceHandle, Status) then
+    begin
+      LastErr := GetLastError;
+      ErrorMessage := 'Cannot query Shell Hardware Detection status: ' +
+        SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')';
+      Exit;
+    end;
+
+    if Status.dwCurrentState <> SERVICE_STOPPED then
+    begin
+      if Status.dwCurrentState <> SERVICE_STOP_PENDING then
+      begin
+        if not ControlService(ServiceHandle, SERVICE_CONTROL_STOP, Status) then
+        begin
+          LastErr := GetLastError;
+          if LastErr <> ERROR_SERVICE_NOT_ACTIVE then
+          begin
+            ErrorMessage := 'Cannot stop Shell Hardware Detection: ' +
+              SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')';
+            Exit;
+          end;
+        end;
+      end;
+
+      StopStartedAt := GetTickCount;
+      repeat
+        Sleep(250);
+        if not QueryServiceStatus(ServiceHandle, Status) then
+        begin
+          LastErr := GetLastError;
+          ErrorMessage := 'Lost Shell Hardware Detection status while stopping it: ' +
+            SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')';
+          Exit;
+        end;
+      until (Status.dwCurrentState = SERVICE_STOPPED) or
+        (GetTickCount - StopStartedAt >= STOP_TIMEOUT_MS);
+
+      if Status.dwCurrentState <> SERVICE_STOPPED then
+      begin
+        ErrorMessage := 'Shell Hardware Detection did not stop within 30 seconds.';
+        Exit;
+      end;
+    end;
+
+    Result := True;
+  finally
+    CloseServiceHandle(ServiceHandle);
+  end;
+end;
+
 { Service management functions }
 
 function InstallService: Boolean;
@@ -141,7 +234,7 @@ var
   WaitCount: Integer;
   LastErr, CopyError: DWORD;
   StartResult: BOOL;
-  StatusMsg: string;
+  StatusMsg, ShellPolicyError: string;
 begin
   Result := False;
   ServiceHandle := 0;
@@ -290,6 +383,15 @@ begin
       Exit;
     end;
 
+    if not DisableShellHardwareDetection(SCManager, ShellPolicyError) then
+    begin
+      MessageBox(0, PChar('ImageWriter Pro was installed, but Windows AutoPlay '
+        + 'could not be disabled.'#13#10#13#10 + ShellPolicyError),
+        'Error', MB_OK or MB_ICONERROR);
+      CloseServiceHandle(ServiceHandle);
+      Exit;
+    end;
+
     // Start the service immediately (we have admin rights since we're installing)
     StartResult := ServiceStart(ServiceHandle, 0, nil);
     if StartResult then
@@ -311,11 +413,12 @@ begin
       end;
 
       CloseServiceHandle(ServiceHandle);
-      Result := True;
+      Result := Status.dwCurrentState = SERVICE_RUNNING;
 
       if Status.dwCurrentState = SERVICE_RUNNING then
       begin
         MessageBox(0, PChar('ImageWriter Pro Service installed and started successfully.'#13#10
+          + 'Shell Hardware Detection was stopped and disabled.'#13#10
           + 'For secure service access, restart ImageWriter from:'#13#10
           + GuiPath),
           'Success', MB_OK or MB_ICONINFORMATION);
@@ -343,11 +446,12 @@ begin
     begin
       LastErr := GetLastError;
       CloseServiceHandle(ServiceHandle);
-      Result := True; // Service was created, just not started
+      Result := LastErr = ERROR_SERVICE_ALREADY_RUNNING;
 
       if LastErr = ERROR_SERVICE_ALREADY_RUNNING then
       begin
-        MessageBox(0, 'ImageWriter Pro Service installed and is already running.',
+        MessageBox(0, 'ImageWriter Pro Service is already running.'#13#10
+          + 'Shell Hardware Detection was stopped and disabled.',
           'Success', MB_OK or MB_ICONINFORMATION);
       end
       else

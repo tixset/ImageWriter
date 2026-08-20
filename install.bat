@@ -141,6 +141,13 @@ if errorlevel 1 (
     goto :failure
 )
 
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$service = Get-CimInstance Win32_Service -Filter 'Name=''ShellHWDetection''' -ErrorAction SilentlyContinue; if ($null -ne $service -and ($service.StartMode -ne 'Disabled' -or $service.State -ne 'Stopped')) { exit 1 }"
+if errorlevel 1 (
+    echo [ERROR] ShellHWDetection is not both disabled and stopped.
+    goto :failure
+)
+
 set "START_MENU_DIR=%ProgramData%\Microsoft\Windows\Start Menu\Programs\ImageWriter"
 set "START_MENU_LINK=%START_MENU_DIR%\ImageWriter Pro.lnk"
 set "DESKTOP_LINK=%PUBLIC%\Desktop\ImageWriter Pro.lnk"
@@ -171,6 +178,7 @@ set "IMAGEWRITER_DESKTOP_LINK="
 echo.
 echo [OK] ImageWriter Pro was installed successfully.
 echo [OK] Service: ImageWriterProSvc ^(running^)
+echo [OK] Windows service: ShellHWDetection ^(disabled and stopped^)
 echo [OK] Start Menu shortcut: "%START_MENU_LINK%"
 echo [OK] All-users Desktop shortcut: "%DESKTOP_LINK%"
 echo.

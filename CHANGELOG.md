@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- `ImageWriterPro.exe --install` now stops `ShellHWDetection` and sets its startup
+  type to `Disabled`, preventing repeated Windows format prompts for Linux
+  partitions. Installation verifies this persistent system-wide AutoPlay change;
+  the documentation includes its side effects and manual restoration commands.
+- `--install` and `--uninstall` now return a non-zero process exit code on failure,
+  allowing `install.bat` and automation to detect service-management errors.
 - Fixed the low-write-speed warning comparing bytes per second directly with
   an MB/s threshold. The configured `5 MB/s` default now uses consistent units.
 - Fixed Pro archive writes failing before the first data block when a physical

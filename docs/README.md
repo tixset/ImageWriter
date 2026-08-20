@@ -34,7 +34,8 @@ The installer:
 1. creates protected Win32 Program Files and `%ProgramData%\ImageWriter\Libraries\` directories;
 2. atomically installs the Pro GUI, service, and embedded compression DLLs;
 3. registers a quoted service path and restricted service ACL;
-4. starts `ImageWriterProSvc`.
+4. stops `ShellHWDetection` and changes its startup type to `Disabled`;
+5. starts `ImageWriterProSvc`.
 
 On 64-bit Windows the Win32 application is installed under `%ProgramFiles(x86)%\ImageWriter\`;
 on 32-bit Windows it uses `%ProgramFiles%\ImageWriter\`. Start the installed shortcut.
@@ -47,6 +48,28 @@ Remove the service with:
 ```cmd
 ImageWriterPro.exe --uninstall
 ```
+
+### Shell Hardware Detection and format prompts
+
+Both `install.bat` and `ImageWriterPro.exe --install` stop and disable the Windows
+`ShellHWDetection` service. This suppresses AutoPlay reactions that can otherwise
+open repeated format prompts when Windows sees Linux partitions on removable media.
+
+This setting applies system-wide, persists across reboots, and also disables normal
+Windows AutoPlay/AutoRun media detection for other removable devices and users.
+Uninstalling ImageWriter Pro does not restore the previous startup mode because the
+installer does not know whether it was Automatic, Manual, or already Disabled before
+installation.
+
+To restore the usual Automatic startup manually, run from an elevated Command Prompt:
+
+```cmd
+sc.exe config ShellHWDetection start= auto
+sc.exe start ShellHWDetection
+```
+
+If the machine intentionally used another startup mode before installation, restore
+that mode instead.
 
 ## Security architecture
 

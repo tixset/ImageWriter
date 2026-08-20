@@ -34,7 +34,8 @@ ImageWriterPro.exe --install
 1. создаёт защищённые каталоги Win32 Program Files и `%ProgramData%\ImageWriter\Libraries\`;
 2. атомарно устанавливает Pro GUI, службу и встроенные compression DLL;
 3. регистрирует quoted service path и ограниченный ACL службы;
-4. запускает `ImageWriterProSvc`.
+4. останавливает `ShellHWDetection` и устанавливает для неё тип запуска `Disabled`;
+5. запускает `ImageWriterProSvc`.
 
 На 64-битной Windows Win32-приложение устанавливается в
 `%ProgramFiles(x86)%\ImageWriter\`, а на 32-битной — в `%ProgramFiles%\ImageWriter\`.
@@ -47,6 +48,29 @@ ImageWriterPro.exe --install
 ```cmd
 ImageWriterPro.exe --uninstall
 ```
+
+### Shell Hardware Detection и окна форматирования
+
+И `install.bat`, и `ImageWriterPro.exe --install` останавливают и отключают службу
+Windows `ShellHWDetection`. Это подавляет реакции AutoPlay, из-за которых Windows
+может показывать несколько предложений форматирования при обнаружении Linux-разделов
+на съёмном носителе.
+
+Изменение применяется ко всей системе, сохраняется после перезагрузки и одновременно
+отключает обычное обнаружение носителей AutoPlay/AutoRun для других устройств и
+пользователей. Удаление ImageWriter Pro не восстанавливает прежний тип запуска:
+установщик не знает, был ли он до установки Automatic, Manual или уже Disabled.
+
+Чтобы вручную вернуть обычный автоматический запуск, выполните в командной строке
+с правами администратора:
+
+```cmd
+sc.exe config ShellHWDetection start= auto
+sc.exe start ShellHWDetection
+```
+
+Если до установки на компьютере намеренно использовался другой тип запуска,
+восстановите именно его.
 
 ## Архитектура безопасности
 

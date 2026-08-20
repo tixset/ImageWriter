@@ -110,14 +110,20 @@ begin
   // === Install Service ===
   if (ParamCount > 0) and (ParamStr(1) = '--install') then
   begin
-    InstallService;
+    if InstallService then
+      ExitCode := 0
+    else
+      ExitCode := 1;
     Exit;
   end;
 
   // === Uninstall Service ===
   if (ParamCount > 0) and (ParamStr(1) = '--uninstall') then
   begin
-    UninstallService;
+    if UninstallService then
+      ExitCode := 0
+    else
+      ExitCode := 1;
     Exit;
   end;
 
