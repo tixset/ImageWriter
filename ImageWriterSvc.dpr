@@ -18,8 +18,8 @@
 {                                                                              }
 {    IMPORTANT: This service does NOT use SvcMgr.TServiceApplication.          }
 {    Instead, it manually registers with SCM via StartServiceCtrlDispatcher    }
-{    and RegisterServiceCtrlHandlerA, then creates the Named Pipe server       }
-{    directly (same as /debug mode). This avoids Delphi 7 SvcMgr issues        }
+{    and RegisterServiceCtrlHandlerW, then creates the Named Pipe server       }
+{    directly (same as /debug mode). This avoids SvcMgr lifecycle issues       }
 {    with Session 0 isolation and modern Windows versions.                     }
 {                                                                              }
 {******************************************************************************}
@@ -86,32 +86,34 @@ var
 //
 // Service control handler - called by SCM to send control codes
 //
-function ServiceCtrlHandler(dwControl: DWORD): DWORD; stdcall;
+procedure ServiceCtrlHandler(dwControl: DWORD); stdcall;
 begin
-  Result := NO_ERROR;
-
   case dwControl of
     SERVICE_CONTROL_STOP,
     SERVICE_CONTROL_SHUTDOWN:
       begin
-        // Set flag FIRST, then report status to SCM
+        // Tell SCM that shutdown has started before interrupting worker I/O.
         ServiceRunning := False;
 
-        // Terminate the worker thread to break out of ConnectNamedPipe
-        if ServiceWorker <> nil then
-          ServiceWorker.Terminate;
-
-        // Close the pipe handle to interrupt any blocking ConnectNamedPipe call.
-        // This is safe because ServiceCtrlHandler runs in a different thread context
-        // (SCM notification thread) than the worker thread.
-        if ServicePipe <> nil then
-          ServicePipe.Disconnect;
-
-        // Report STOP_PENDING with a reasonable wait hint
         ServiceStatus.dwCurrentState := SERVICE_STOP_PENDING;
-        ServiceStatus.dwWaitHint := 10000; // 10 seconds max for cleanup
+        ServiceStatus.dwControlsAccepted := 0;
+        ServiceStatus.dwWin32ExitCode := NO_ERROR;
+        ServiceStatus.dwWaitHint := 30000;
         ServiceStatus.dwCheckPoint := 1;
         SetServiceStatus(ServiceStatusHandle, ServiceStatus);
+
+        // Terminate the worker and cancel synchronous pipe/disk I/O issued by it.
+        // Closing a handle from another thread alone does not reliably interrupt
+        // ConnectNamedPipe/ReadFile on all supported Windows versions.
+        if ServiceWorker <> nil then
+        begin
+          ServiceWorker.Terminate;
+          CancelSynchronousIo(ServiceWorker.Handle);
+        end;
+
+        // Also disconnect/close the pipe so command processing observes shutdown.
+        if ServicePipe <> nil then
+          ServicePipe.Disconnect;
       end;
     SERVICE_CONTROL_INTERROGATE:
       begin
@@ -211,6 +213,8 @@ begin
 
   // Report SERVICE_STOPPED to SCM
   ServiceStatus.dwCurrentState := SERVICE_STOPPED;
+  ServiceStatus.dwControlsAccepted := 0;
+  ServiceStatus.dwWin32ExitCode := NO_ERROR;
   ServiceStatus.dwWaitHint := 0;
   ServiceStatus.dwCheckPoint := 0;
   SetServiceStatus(ServiceStatusHandle, ServiceStatus);

@@ -10,6 +10,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Added `install.bat` for a complete elevated ImageWriter Pro setup: it validates
+  the release binaries, invokes the protected service installer, verifies that
+  `ImageWriterProSvc` is running, and creates all-users Desktop and Start Menu
+  shortcuts to the protected executable. Before requesting UAC, mapped-drive and
+  UNC installations are staged in a local temporary directory because elevated
+  Windows processes may not inherit the user's network drive mappings. The
+  non-elevated launcher also creates a shortcut in the interactive user's real
+  Desktop known folder, including OneDrive or policy-redirected desktops.
+
+### Documentation
+
+- Refreshed the main-window screenshot and synchronized the installation paths,
+  Pro health-diagnostics scope, current security limitations, compression-library
+  test path, and Delphi 12 HtmlViewer setup with the implementation.
+- Documented the HtmlViewer upstream repository and reproducible submodule setup;
+  moved compression-DLL deployment and hash details from `lib/` to `resources/`.
+
+### Bug Fixes
+
+- Fixed the low-write-speed warning comparing bytes per second directly with
+  an MB/s threshold. The configured `5 MB/s` default now uses consistent units.
+- Fixed Pro archive writes failing before the first data block when a physical
+  disk exposed multiple drive letters. The service now retains a separate lock
+  handle for every volume instead of replacing the previous lock, and unlocks
+  the matching volume during cleanup.
+- Service and direct archive writes now consume decompression streams through
+  EOF instead of relying on `TStream.Size` or an estimated compression ratio.
+  This supports non-seekable XZ streams and prevents silently truncated images.
+  Service failures now include the rejected command, timeout, stream or Windows
+  write error in the GUI log instead of only reporting `Streaming copy failed`.
+- Fixed XZ/GZIP/BZIP2 progress reaching 100% while decompression was still
+  writing. The estimate now uses the parsed end of the last partition when that
+  is larger than the compression-ratio estimate, and estimated progress is
+  capped at `99%+` until the stream reaches its real EOF.
+- Restored health-status icons, colours, tooltips and reports in the non-elevated
+  Pro GUI. It now performs the non-privileged WMI health classification locally,
+  while physical size and partition access remain delegated to the authenticated
+  service.
+- Replaced the Pro service's separate MBR-only partition summary with the same
+  MBR/GPT and filesystem-aware analyzer used by the standard application. The
+  service now also rejects invalid paths before partition or disk-size queries
+  and preserves debug, warning and error severity in the GUI log.
+- The Pro window and taskbar title now identify the application as
+  `ImageWriter Pro` instead of `ImageWriter`.
+- `/dev/random` and `/dev/zero` are now permanent `EditIn` choices even when a
+  saved file history exists. Pseudo-devices are excluded from persisted history
+  and are no longer incorrectly expanded into Windows filesystem paths.
+- Fixed removable devices showing the size of their largest mounted partition
+  instead of their full physical capacity in `ComboDevice`. Once a volume has
+  been mapped to a physical disk, the list now queries that disk's real size and
+  uses the partition extent only as a fallback.
+- Fixed an access violation immediately after starting an archive write. Cached
+  partition records contain managed Delphi strings and are now copied with
+  reference-counted record assignment instead of a raw `Move`, so the write
+  confirmation dialog no longer reads dangling string pointers.
+- Stopped logging XZ, BZIP2, TAR and 7z inputs as `Regular file` while checking
+  ZIP/GZIP comments; their archive type is already reported by format detection.
+- Fixed `ImageWriterPro.exe --uninstall` leaving `ImageWriterSvc.exe` running:
+  the service now cancels pending synchronous worker I/O during STOP, named-pipe
+  connection waits are interruptible, and uninstall waits for `SERVICE_STOPPED`
+  before removing the service or reporting success.
+- Fixed Pro startup reporting a successful service connection before executable
+  authentication completed. Startup now verifies the connection with `PING`,
+  reports the protected path requirement, and detects broken pipes immediately.
+- Removed blocking named-pipe flushes that could deadlock GUI startup when the
+  service rejected a client during executable authentication.
+- Moved application logs from the protected compression-library directory to the
+  per-user `%LOCALAPPDATA%\ImageWriter\Logs\` directory.
+- Linux partitions now report `ERROR_UNRECOGNIZED_VOLUME` as informational instead
+  of a device-health warning; an empty removable-device list is also informational.
+- Replaced accidentally embedded x64 compression libraries with the reviewed x86
+  `zlib1.dll`, `libbz2.dll`, and `liblzma.dll` payloads required by the Win32 GUI.
+  The payloads are now tracked and resource regeneration rejects non-x86 DLLs,
+  preventing runtime `ERROR_BAD_EXE_FORMAT` (Windows error 193).
+- Compression-library load failures now use the Unicode-safe `SysErrorMessage`
+  path, preventing garbled Windows error descriptions in the application log.
+- Fixed GZIP decompression always failing with zlib `Z_DATA_ERROR`: after parsing
+  the GZIP header, the stream now initializes inflate in raw-DEFLATE mode
+  (`windowBits = -15`) and handles `Z_STREAM_END` without a spurious buffer error.
+- Added a trailing HTML whitespace sentinel so HtmlViewer clipboard export no
+  longer drops the final visible character from each log line.
+- Multi-line partition information now converts CRLF, CR, and LF to explicit
+  HTML line breaks, preventing HtmlViewer from rendering the complete partition
+  table as a single line.
+- Fixed `resources/update_rc.bat` truncating `resources_pro.rc` at the unescaped
+  parentheses in its manifest comment.
+- Fixed double-free `Invalid pointer operation` failures after ZIP, GZIP, and
+  TAR.GZ header analysis by making archive wrappers non-owning by default,
+  matching every caller that already releases its source/target stream.
+- Fixed XZ and BZIP2 streaming initialization: format headers are now rewound
+  after validation so the native decoder receives the complete container, and
+  compressed input uses persistent buffers instead of pointers to expired stack
+  storage. This resolves XZ `LZMA_FORMAT_ERROR` (error 7).
+- Archive partition probing now releases its source file in a `finally` block,
+  including decoder-construction and decompression failure paths.
+
 ## [2.3.0] - 2026-08-19
 
 ### 🔒 Security Fixes (2026-08-06)
@@ -38,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All compression DLLs are loaded only by absolute protected path
 
 ### 📝 Documentation and Resources (2026-08-06)
+- Added detailed security/critical-issues and documentation audit reports under `reports/`
 - Added source artwork for the application icon (`resources/icon.png` and `resources/icon.psd`) and refreshed executable/resource icons
 - Added `resources/update_rc.bat` for reproducible regeneration of standard and Pro resource scripts
 - Updated the ImageWriter Service Delphi project metadata and explicit unit references

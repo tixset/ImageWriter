@@ -86,11 +86,12 @@ begin
   fileStream := nil;
   
   try
-    // Open file as stream (except for 7z which uses external process)
-    if ArchiveType <> at7Zip then
-      fileStream := TFileStream.Create(ArchiveFile, fmOpenRead or fmShareDenyWrite);
-    
-    case ArchiveType of
+    try
+      // Open file as stream (except for 7z which uses external process)
+      if ArchiveType <> at7Zip then
+        fileStream := TFileStream.Create(ArchiveFile, fmOpenRead or fmShareDenyWrite);
+
+      case ArchiveType of
       atZip:
         begin
           zipStream := TZipInputStream.Create(fileStream);
@@ -220,28 +221,25 @@ begin
           end;
         end;
         
-    else
-      // Unknown archive type
-      FreeAndNil(Result);
-      if Assigned(fileStream) then
-        FreeAndNil(fileStream);
-      Exit;
+      else
+        // Unknown archive type
+        FreeAndNil(Result);
+        Exit;
+      end;
+
+      // Reset stream position to beginning
+      Result.Position := 0;
+
+    except
+      on E: Exception do
+      begin
+        FreeAndNil(Result);
+        raise;
+      end;
     end;
-    
-    // Reset stream position to beginning
-    Result.Position := 0;
-    
-  except
-    on E: Exception do
-    begin
-      FreeAndNil(Result);
-      raise;
-    end;
-  end;
-  
-  // Clean up file stream
-  if Assigned(fileStream) then
+  finally
     FreeAndNil(fileStream);
+  end;
 end;
 
 class function TArchivePartitionReader.DetectPartitionTableInArchive(const ArchiveFile: string; ArchiveType: TArchiveType): TPartitionTableType;

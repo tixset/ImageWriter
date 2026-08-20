@@ -62,17 +62,31 @@ Do not merge the Standard and Pro DCU directories: stale units compiled without 
 - `resources/resources.RES` and `resources/resources_pro.RES` are compiled resources included by the two GUI `.dpr` files.
 - `resources/update_rc.bat` regenerates the RC text; a Windows resource compiler is still required to rebuild the `.RES` files.
 - Compression DLL payloads are embedded as `RCDATA` resources.
+- Payload provenance, hashes, and secure deployment are documented in
+  `resources/README.md`.
 - Application version `2.3.0.0` is synchronized in `.dof`, `.dproj`, manifests, RC/RES files, CLI constants, and release documentation.
 
 ## Secure Pro service installation
 
-Run once from an elevated context:
+For a complete installation with automatic elevation and all-users Desktop and
+Start Menu shortcuts, place both freshly built executables next to the script and run:
+
+```cmd
+install.bat
+```
+
+For a service-only/manual installation, run once from an elevated context:
 
 ```cmd
 ImageWriterPro.exe --install
 ```
 
-Installation copies the GUI and service atomically to `%ProgramFiles%\ImageWriter\`, installs compression DLLs under `%ProgramData%\ImageWriter\Libraries\`, applies protected ACLs, registers a quoted service path, and starts `ImageWriterProSvc`. Restart the GUI from `%ProgramFiles%\ImageWriter\ImageWriterPro.exe`; the service rejects clients from other executable paths.
+Installation copies the GUI and service atomically to the Win32 Program Files
+directory (`%ProgramFiles(x86)%\ImageWriter\` on 64-bit Windows), installs
+compression DLLs under `%ProgramData%\ImageWriter\Libraries\`, applies protected
+ACLs, registers a quoted service path, and starts `ImageWriterProSvc`. Restart the
+GUI from the shortcut created by `install.bat`; the service rejects clients from
+other executable paths.
 
 Remove the service with:
 

@@ -82,11 +82,9 @@ begin
   try
     while not Terminated do
     begin
-      // Wait for client connection with INFINITE timeout.
-      // The client (TServiceClient.Connect) has a 5-second timeout,
-      // so the server must wait long enough for the client to connect.
-      // Using INFINITE ensures we don't busy-loop recreating the pipe.
-      if not FPipe.WaitForConnection(INFINITE) then
+      // Wake at least once per second so Terminate is observed even when STOP
+      // races with creation of a new named-pipe instance.
+      if not FPipe.WaitForConnection(1000) then
       begin
         if Terminated then
           Exit;
@@ -97,6 +95,9 @@ begin
       if not FPipe.AuthenticateClientExecutable(ExpectedClient, AuthError) then
       begin
         ServiceLog('Rejected pipe client: ' + AuthError);
+        FPipe.SendMessage(ipcError,
+          'Access denied. Start ImageWriter Pro from the protected installation path: ' +
+          ExpectedClient + '. Details: ' + AuthError);
         FPipe.Disconnect;
         Continue;
       end;

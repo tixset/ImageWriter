@@ -2,6 +2,9 @@
 *.dcu
 *.exe
 *.dll
+!resources/zlib1.dll
+!resources/libbz2.dll
+!resources/liblzma.dll
 *.bpl
 *.bpi
 *.dcp
@@ -109,6 +112,7 @@ docs/*_SUMMARY*.md
 
 # Lib folder (external dependencies)
 lib/*.dll
+lib/*/*
 !lib/README.md
 
 # Build artifacts - keep manifests in repo

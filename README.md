@@ -20,7 +20,7 @@
 
 ## 📸 Screenshot
 
-![Main window — project list](assets/screenshots/main-window.png)
+![ImageWriter Pro main window](assets/screenshots/main-window.png)
 
 ---
 
@@ -41,6 +41,7 @@ ImageWriter is a modernized and enhanced version of the dd for Windows utility, 
 
 ```
 ImageWriter/
+├── install.bat                   # Complete elevated Pro installation
 ├── ImageWriter.dpr/.dproj       # Standard elevated application
 ├── ImageWriterPro.dpr/.dproj    # Pro GUI using the Windows service
 ├── ImageWriterSvc.dpr/.dproj    # LocalSystem service
@@ -52,12 +53,14 @@ ImageWriter/
 │   ├── SecurityUtils.pas        # Protected installation/data directories
 │   ├── managers/                # 16 business-logic units
 │   └── studio/                  # Hashing, RNG, and legacy helper units
-├── resources/                   # Manifests, icons, RC sources, and compiled RES files
+├── resources/                   # Manifests, icons, RC/RES files, and compression DLLs
+│   └── README.md                # Resource regeneration and DLL deployment notes
 ├── lib/
 │   ├── HtmlViewer/              # Git submodule required by the GUI projects
-│   └── README.md                # Compression DLL deployment notes
+│   └── README.md                # HtmlViewer source and setup instructions
 ├── tests/                       # DUnit sources and PowerShell test scripts
 ├── docs/                        # English/Russian guides and technical notes
+├── reports/                     # Dated audit reports (historical snapshots)
 ├── assets/screenshots/          # Documentation images
 ├── .github/workflows/           # Repository checks; no Delphi build runner
 ├── BUILD_CONFIGURATION.md       # Canonical build instructions
@@ -83,7 +86,7 @@ ImageWriter/
 - 📊 **Progress Tracking** - Real-time progress bar and status updates with ETA and speed
 - 🌐 **Network Shares** - Pro version supports network-mounted drives (UNC paths)
 - 🔄 **Dynamic Loading** - On-demand library loading for better startup performance
-- 📝 **Comprehensive Logging** - Detailed operation logs with log rotation
+- 📝 **Comprehensive Logging** - Detailed per-user operation logs
 - 🔧 **Clean Code Architecture** - Modular design with 15+ manager modules
 - 🧪 **Test Sources** - DUnit and PowerShell tests are present; see the current limitations in `tests/README.md`
 - 🎯 **Active Development** - Recent refactoring and GitHub-ready infrastructure
@@ -102,7 +105,7 @@ ImageWriter/
 
 - Windows 7 or later (Vista supported with limitations)
 - Administrator privileges for writing to disk devices
-- zlib1.dll (included, auto-extracted when needed)
+- The bundled 32-bit compression DLLs are installed or extracted automatically
 
 ### Building from Source
 
@@ -134,6 +137,14 @@ Build order: `ImageWriter.dproj` → `ImageWriterPro.dproj` → `ImageWriterSvc.
 - **ImageWriterSvc.exe** - Windows Service for privileged disk operations (used by Pro version)
 
 **Windows Service Setup (ImageWriter Pro, requires Administrator):**
+```cmd
+install.bat
+```
+This performs the protected installation, verifies the service, and creates
+all-users Desktop and Start Menu shortcuts. Keep `install.bat`,
+`ImageWriterPro.exe`, and `ImageWriterSvc.exe` together when running it.
+
+For manual service-only setup:
 ```cmd
 ImageWriterPro.exe --install
 ```

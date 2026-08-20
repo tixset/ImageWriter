@@ -37,6 +37,7 @@ type
   private
     FPipe: TObject;  // TIPCPipeClient, but declared as TObject to avoid IFDEF in interface
     FConnected: Boolean;
+    FLastError: string;
     FOnProgress: TWriteProgressEvent;
     FCancelRequested: Boolean;
   public
@@ -45,7 +46,9 @@ type
     function Connect: Boolean;
     procedure Disconnect;
     property Connected: Boolean read FConnected;
-    function SendCommand(const Command: string; out Response: string): Boolean;
+    property LastError: string read FLastError;
+    function SendCommand(const Command: string; out Response: string;
+      TimeoutMS: DWORD = 30000): Boolean;
     function Ping: Boolean;
     class function EnsureServiceRunning: Boolean;
     class function EnsureServiceRunningElevated: Boolean; // UAC-elevated start fallback
@@ -67,7 +70,7 @@ implementation
 
 {$IFDEF IMAGEWRITER_PRO}
 uses
-  IPCPipe, WinSvc, ShellAPI;
+  IPCPipe, WinSvc, ShellAPI, SecurityUtils;
 
 // Redeclare StartService - Unicode variant (Delphi 12: Char = WideChar)
 function ServiceStart(hService: SC_HANDLE; dwNumServiceArgs: DWORD;
@@ -80,6 +83,7 @@ begin
   inherited Create;
   FPipe := TIPCPipeClient.Create(SERVICE_PIPE_NAME);
   FConnected := False;
+  FLastError := '';
 end;
 
 destructor TServiceClient.Destroy;
@@ -91,15 +95,50 @@ begin
 end;
 
 function TServiceClient.Connect: Boolean;
+var
+  ActualExecutable: string;
+  ExpectedExecutable: string;
 begin
+  FLastError := '';
   if FConnected then
   begin
-    Result := True;
+    Result := Ping;
+    if not Result then
+      Disconnect;
     Exit;
   end;
 
-  Result := TIPCPipeClient(FPipe).Connect(5000);
-  FConnected := Result;
+  // Fail before opening the pipe when this portable copy can never pass the
+  // service-side executable authentication. This also makes the diagnostic
+  // deterministic: DisconnectNamedPipe may discard an unread rejection frame.
+  ActualExecutable := ExpandFileName(ParamStr(0));
+  ExpectedExecutable := ExpandFileName(GetProtectedInstallPath + 'ImageWriterPro.exe');
+  if CompareText(ActualExecutable, ExpectedExecutable) <> 0 then
+  begin
+    FLastError := 'Access denied. Start ImageWriter Pro from the protected installation path: ' +
+      ExpectedExecutable + '. Current executable: ' + ActualExecutable;
+    Result := False;
+    Exit;
+  end;
+
+  if not TIPCPipeClient(FPipe).Connect(3000) then
+  begin
+    FLastError := 'The service pipe is not available.';
+    Result := False;
+    Exit;
+  end;
+
+  FConnected := True;
+  // A pipe handle alone does not mean that the service accepted this client.
+  // PING completes service-side executable authentication and detects an
+  // immediately rejected portable/unprotected GUI before startup reports success.
+  Result := Ping;
+  if not Result then
+  begin
+    if FLastError = '' then
+      FLastError := 'The service rejected the connection or did not answer PING.';
+    Disconnect;
+  end;
 end;
 
 procedure TServiceClient.Disconnect;
@@ -114,7 +153,8 @@ begin
   FCancelRequested := True;
 end;
 
-function TServiceClient.SendCommand(const Command: string; out Response: string): Boolean;
+function TServiceClient.SendCommand(const Command: string; out Response: string;
+  TimeoutMS: DWORD): Boolean;
 var
   MsgType: TIPCMessageType;
   Data: string;
@@ -122,12 +162,20 @@ var
 begin
   Result := False;
   Response := '';
+  FLastError := '';
 
   if not FConnected then
+  begin
+    FLastError := 'Service client is not connected.';
     Exit;
+  end;
 
   if not TIPCPipeClient(FPipe).SendMessage(ipcCommand, Command) then
+  begin
+    FLastError := 'The service connection was closed while sending a command.';
+    Disconnect;
     Exit;
+  end;
 
   TimeoutStart := GetTickCount;
   while True do
@@ -144,6 +192,7 @@ begin
         ipcError:
           begin
             Response := 'ERROR: ' + Data;
+            FLastError := Data;
             Break;
           end;
         ipcLog:
@@ -153,9 +202,18 @@ begin
       end;
     end;
 
-    if GetTickCount - TimeoutStart > 30000 then
+    if not TIPCPipeClient(FPipe).Connected then
+    begin
+      FConnected := False;
+      if FLastError = '' then
+        FLastError := 'The service closed the connection.';
+      Break;
+    end;
+
+    if GetTickCount - TimeoutStart > TimeoutMS then
     begin
       Response := 'ERROR: Command timeout';
+      FLastError := 'The service command timed out.';
       Break;
     end;
   end;
@@ -165,53 +223,72 @@ function TServiceClient.Ping: Boolean;
 var
   Response: string;
 begin
-  Result := SendCommand('PING', Response) and (Response = 'PONG');
+  Result := SendCommand('PING', Response, 3000) and (Response = 'PONG');
 end;
 
 function TServiceClient.WriteToDevice(const DevicePath: string; Data: TStream;
   BlockSize: Int64): Boolean;
 var
-  Response: string;
+  CloseResponse, Response: string;
   Buffer: Pointer;
   BytesRead: DWORD;
   TotalProcessed: Int64;
-  TotalSize: Int64;
   MsgType: TIPCMessageType;
   DataStr: string;
+  ReachedEOF: Boolean;
+  WriteError: string;
 begin
   Result := False;
+  FLastError := '';
 
   if not FConnected then
+  begin
+    FLastError := 'Service client is not connected.';
     Exit;
+  end;
+
+  if (BlockSize < IPC_MIN_IO_BLOCK_SIZE) or
+     (BlockSize > IPC_MAX_IO_BLOCK_SIZE) then
+  begin
+    FLastError := Format('Invalid write block size: %d bytes.', [BlockSize]);
+    Exit;
+  end;
 
   // Step 1: Open device via service
   if not SendCommand('OPENDEVICE|' + DevicePath, Response) then
     Exit;
 
   if Copy(Response, 1, 2) <> 'OK' then
-    Exit;
-
-  FCancelRequested := False;
-
-  TotalSize := Data.Size - Data.Position;
-  if TotalSize <= 0 then
   begin
-    // Nothing to write, just close
-    SendCommand('CLOSEDEVICE', Response);
-    Result := True;
+    FLastError := Response;
     Exit;
   end;
 
-  // Step 2: Stream data blocks via IPC
+  FCancelRequested := False;
+
+  // Step 2: stream until EOF. Decompressing streams such as XZ deliberately
+  // report Size=-1 and do not support Position/Seek.
   GetMem(Buffer, BlockSize);
   try
     TotalProcessed := 0;
-    while TotalProcessed < TotalSize do
+    ReachedEOF := False;
+    while not FCancelRequested do
     begin
       // Read block from source stream
-      BytesRead := Data.Read(Buffer^, BlockSize);
+      try
+        BytesRead := Data.Read(Buffer^, BlockSize);
+      except
+        on E: Exception do
+        begin
+          FLastError := 'Failed to read the decompressed stream: ' + E.Message;
+          Break;
+        end;
+      end;
       if BytesRead = 0 then
+      begin
+        ReachedEOF := True;
         Break;
+      end;
 
       // Send WRITEDATA command
       if not SendCommand('WRITEDATA', Response) then
@@ -219,24 +296,39 @@ begin
 
       // Wait for READY response
       if Response <> 'READY' then
+      begin
+        FLastError := 'Service rejected a write block: ' + Response;
         Break;
+      end;
 
       // Send binary data block as ipcData
       SetLength(DataStr, BytesRead);
       Move(Buffer^, DataStr[1], BytesRead);
 
       if not TIPCPipeClient(FPipe).SendMessage(ipcData, DataStr) then
+      begin
+        FLastError := 'The service connection closed while sending a data block.';
         Break;
+      end;
 
       // Wait for write confirmation
       if not TIPCPipeClient(FPipe).ReceiveMessage(MsgType, Response, 30000) then
+      begin
+        FLastError := 'Timed out waiting for the service to write a data block.';
         Break;
+      end;
 
       if MsgType <> ipcResponse then
+      begin
+        FLastError := 'Unexpected service response while writing data.';
         Break;
+      end;
 
       if Copy(Response, 1, 2) <> 'OK' then
+      begin
+        FLastError := Response;
         Break;
+      end;
 
       Inc(TotalProcessed, BytesRead);
 
@@ -252,9 +344,28 @@ begin
   end;
 
   // Step 3: Close device
-  SendCommand('CLOSEDEVICE', Response);
+  // SendCommand clears FLastError, so preserve the actual streaming failure
+  // while still making a best-effort attempt to flush and close the device.
+  WriteError := FLastError;
+  if not SendCommand('CLOSEDEVICE', CloseResponse) then
+  begin
+    if WriteError = '' then
+      WriteError := FLastError;
+  end
+  else if (Copy(CloseResponse, 1, 2) <> 'OK') and (WriteError = '') then
+    WriteError := CloseResponse;
+  FLastError := WriteError;
 
-  Result := (TotalProcessed > 0) and (TotalProcessed >= TotalSize) and not FCancelRequested;
+  Result := (TotalProcessed > 0) and ReachedEOF and not FCancelRequested;
+  if not Result and (FLastError = '') then
+  begin
+    if FCancelRequested then
+      FLastError := 'Write cancelled by user.'
+    else if TotalProcessed = 0 then
+      FLastError := 'The decompressed stream produced no data.'
+    else
+      FLastError := 'The data stream ended without a clean EOF.';
+  end;
 end;
 
 function TServiceClient.ReadFromDevice(const DevicePath: string; Data: TStream;
@@ -523,6 +634,7 @@ begin
   inherited Create;
   FPipe := nil;
   FConnected := False;
+  FLastError := '';
 end;
 
 destructor TServiceClient.Destroy;
@@ -543,7 +655,8 @@ procedure TServiceClient.RequestCancel;
 begin
 end;
 
-function TServiceClient.SendCommand(const Command: string; out Response: string): Boolean;
+function TServiceClient.SendCommand(const Command: string; out Response: string;
+  TimeoutMS: DWORD): Boolean;
 begin
   Response := 'ERROR: Service not available in this version';
   Result := False;

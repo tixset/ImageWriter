@@ -14,7 +14,16 @@
 
 ## Установка службы ImageWriter Pro
 
-Поместите свежесобранные `ImageWriterPro.exe` и `ImageWriterSvc.exe` рядом и выполните от администратора:
+Поместите `install.bat`, свежесобранные `ImageWriterPro.exe` и
+`ImageWriterSvc.exe` рядом и запустите:
+
+```cmd
+install.bat
+```
+
+Скрипт сам запросит права администратора, выполнит защищённую установку, проверит,
+что служба `ImageWriterProSvc` запущена, и создаст общесистемные ярлыки на рабочем
+столе и в меню «Пуск». Для ручной установки только службы выполните от администратора:
 
 ```cmd
 ImageWriterPro.exe --install
@@ -22,12 +31,16 @@ ImageWriterPro.exe --install
 
 Установщик:
 
-1. создаёт защищённые каталоги `%ProgramFiles%\ImageWriter\` и `%ProgramData%\ImageWriter\Libraries\`;
+1. создаёт защищённые каталоги Win32 Program Files и `%ProgramData%\ImageWriter\Libraries\`;
 2. атомарно устанавливает Pro GUI, службу и встроенные compression DLL;
 3. регистрирует quoted service path и ограниченный ACL службы;
 4. запускает `ImageWriterProSvc`.
 
-После установки запускайте `%ProgramFiles%\ImageWriter\ImageWriterPro.exe`: служба аутентифицирует именно этот защищённый путь клиента. Если служба недоступна, Pro-приложение прекращает запись и предлагает установить службу; автоматического fallback на старый elevated worker нет.
+На 64-битной Windows Win32-приложение устанавливается в
+`%ProgramFiles(x86)%\ImageWriter\`, а на 32-битной — в `%ProgramFiles%\ImageWriter\`.
+Запускайте созданный установщиком ярлык: служба аутентифицирует именно этот защищённый
+путь клиента. Если служба недоступна, Pro-приложение прекращает запись и предлагает
+установить службу; автоматического fallback на старый elevated worker нет.
 
 Удаление:
 
@@ -65,7 +78,12 @@ Pipe использует ACL уровня medium integrity. До обработ
 4. Подтвердите разрушительную операцию.
 5. Проверьте лог и итоговый статус.
 
-Проект поддерживает raw-образы, архивные входные/выходные пути, анализ MBR/GPT, WMI/SMART-диагностику, сетевые источники в Pro, прогресс, темы и сохранение настроек. Конкретный формат может требовать соответствующую встроенную DLL или внешний 7-Zip.
+Проект поддерживает raw-образы, архивные входные/выходные пути, анализ MBR/GPT,
+диагностику устройств, сетевые источники в Pro, прогресс, темы и сохранение настроек.
+Стандартный GUI с повышенными правами может выполнять raw SMART-проверки. Обычно
+неповышенный Pro GUI сейчас использует WMI-классификацию состояния; служба предоставляет
+привилегированную информацию о диске и разделах, но не передаёт SMART-данные.
+Конкретный формат может требовать соответствующую встроенную DLL или внешний 7-Zip.
 
 ## Состояние CLI
 
@@ -102,6 +120,7 @@ git submodule update --init --recursive
 
 ```text
 ImageWriter/
+├── install.bat                   # Полная установка Pro с повышением прав
 ├── ImageWriter.dpr/.dproj       # Стандартный GUI
 ├── ImageWriterPro.dpr/.dproj    # Pro GUI
 ├── ImageWriterSvc.dpr/.dproj    # Windows-служба
@@ -118,6 +137,7 @@ ImageWriter/
 ├── lib/HtmlViewer/              # Обязательный Git submodule
 ├── tests/                       # Исходники DUnit и PowerShell-тестов
 ├── docs/                        # Актуальные руководства и заметки
+├── reports/                     # Датированные снимки аудитов
 └── .github/workflows/           # Структурные проверки, не Delphi build pipeline
 ```
 
@@ -130,8 +150,10 @@ ImageWriter/
 ## Каталоги настроек и данных
 
 - пользовательские настройки: `%LOCALAPPDATA%\ImageWriter\ImageWriter.ini`;
+- журналы приложения: `%LOCALAPPDATA%\ImageWriter\Logs\`;
 - защищённые compression DLL: `%ProgramData%\ImageWriter\Libraries\`;
-- защищённая установка Pro GUI/службы: `%ProgramFiles%\ImageWriter\`.
+- защищённая установка Pro GUI/службы: `%ProgramFiles(x86)%\ImageWriter\` на
+  64-битной Windows, `%ProgramFiles%\ImageWriter\` на 32-битной Windows.
 
 Настройки являются данными, а не executable-кодом. DLL намеренно не загружаются из пользовательского профиля.
 
@@ -141,3 +163,4 @@ ImageWriter/
 - [Диагностика накопителей](DEVICE_HEALTH_FEATURES.md)
 - [Вклад в проект](../CONTRIBUTING.md)
 - [История релизов](../CHANGELOG.md)
+- [Аудиты безопасности и документации](../reports/)

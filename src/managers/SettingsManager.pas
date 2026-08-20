@@ -63,6 +63,14 @@ implementation
 uses
   StrUtils;
 
+function IsSpecialInputPath(const Path: string): Boolean;
+begin
+  Result := SameText(Trim(Path), '/dev/random') or
+            SameText(Trim(Path), '/dev/zero') or
+            SameText(Trim(Path), '/dev/null') or
+            (Trim(Path) = '-');
+end;
+
 // Shell API function for getting special folder paths
 function SHGetFolderPath(hwndOwner: HWND; nFolder: Integer; hToken: THandle;
   dwFlags: DWORD; pszPath: PChar): HRESULT; stdcall; external 'shell32.dll' name 'SHGetFolderPathA';
@@ -224,7 +232,7 @@ end;
 procedure TSettingsManager.SaveFileHistory(ComboBox: TComboBox);
 var
   HistoryFile: TextFile;
-  i: Integer;
+  i, SavedCount: Integer;
 begin
   if not Assigned(ComboBox) then
     Exit;
@@ -233,11 +241,16 @@ begin
     AssignFile(HistoryFile, FHistoryPath);
     Rewrite(HistoryFile);
     try
+      SavedCount := 0;
       for i := 0 to ComboBox.Items.Count - 1 do
       begin
-        if i >= FMaxHistoryItems then
+        // Pseudo-devices are permanent UI entries, not file-history records.
+        if IsSpecialInputPath(ComboBox.Items[i]) then
+          Continue;
+        if SavedCount >= FMaxHistoryItems then
           Break;
         WriteLn(HistoryFile, ComboBox.Items[i]);
+        Inc(SavedCount);
       end;
     finally
       CloseFile(HistoryFile);
@@ -257,6 +270,11 @@ begin
     Exit;
 
   if Trim(FilePath) = '' then
+    Exit;
+
+  // These entries are supplied by the UI and must never be expanded into a
+  // drive-relative Windows path such as W:\dev\zero.
+  if IsSpecialInputPath(FilePath) then
     Exit;
 
   // Normalize path

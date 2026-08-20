@@ -371,14 +371,22 @@ begin
 end;
 
 function UninstallService: Boolean;
+const
+  STOP_TIMEOUT_MS = 30000;
+  SERVICE_DELETE_ACCESS = $00010000; // WinAPI DELETE access right
 var
   SCManager: SC_HANDLE;
   ServiceHandle: SC_HANDLE;
   Status: SERVICE_STATUS;
+  LastErr: DWORD;
+  StopStartedAt: DWORD;
+  StatusMsg: string;
 begin
   Result := False;
+  ServiceHandle := 0;
+  FillChar(Status, SizeOf(Status), 0);
 
-  SCManager := OpenSCManager(nil, nil, SC_MANAGER_ALL_ACCESS);
+  SCManager := OpenSCManager(nil, nil, SC_MANAGER_CONNECT);
   if SCManager = 0 then
   begin
     MessageBox(0, 'Cannot open Service Control Manager.'#13#10
@@ -388,7 +396,8 @@ begin
   end;
 
   try
-    ServiceHandle := OpenService(SCManager, PChar(SERVICE_NAME), SERVICE_ALL_ACCESS);
+    ServiceHandle := OpenService(SCManager, PChar(SERVICE_NAME),
+      SERVICE_STOP or SERVICE_QUERY_STATUS or SERVICE_DELETE_ACCESS);
     if ServiceHandle = 0 then
     begin
       MessageBox(0, 'Service is not installed.',
@@ -397,23 +406,74 @@ begin
       Exit;
     end;
 
-    ControlService(ServiceHandle, SERVICE_CONTROL_STOP, Status);
-    Sleep(1000);
+    try
+      if not QueryServiceStatus(ServiceHandle, Status) then
+      begin
+        LastErr := GetLastError;
+        MessageBox(0, PChar('Cannot query service status. Error: ' +
+          SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')'),
+          'Error', MB_OK or MB_ICONERROR);
+        Exit;
+      end;
 
-    if DeleteService(ServiceHandle) then
-    begin
-      Result := True;
-      MessageBox(0, 'ImageWriter Pro Service uninstalled successfully.',
-        'Success', MB_OK or MB_ICONINFORMATION);
-    end
-    else
-    begin
-      MessageBox(0, PChar('Failed to delete service. Error: '
-        + SysErrorMessage(GetLastError)),
-        'Error', MB_OK or MB_ICONERROR);
+      if Status.dwCurrentState <> SERVICE_STOPPED then
+      begin
+        if Status.dwCurrentState <> SERVICE_STOP_PENDING then
+        begin
+          if not ControlService(ServiceHandle, SERVICE_CONTROL_STOP, Status) then
+          begin
+            LastErr := GetLastError;
+            if LastErr <> ERROR_SERVICE_NOT_ACTIVE then
+            begin
+              MessageBox(0, PChar('Cannot stop ImageWriter Pro Service. Error: ' +
+                SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')'),
+                'Error', MB_OK or MB_ICONERROR);
+              Exit;
+            end;
+          end;
+        end;
+
+        // Do not report successful removal while ImageWriterSvc.exe is alive.
+        StopStartedAt := GetTickCount;
+        repeat
+          Sleep(250);
+          if not QueryServiceStatus(ServiceHandle, Status) then
+          begin
+            LastErr := GetLastError;
+            MessageBox(0, PChar('Lost service status while waiting for it to stop. Error: ' +
+              SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')'),
+              'Error', MB_OK or MB_ICONERROR);
+            Exit;
+          end;
+        until (Status.dwCurrentState = SERVICE_STOPPED) or
+          (GetTickCount - StopStartedAt >= STOP_TIMEOUT_MS);
+
+        if Status.dwCurrentState <> SERVICE_STOPPED then
+        begin
+          StatusMsg := 'ImageWriter Pro Service did not stop within 30 seconds.'#13#10 +
+            'Current service state: ' + IntToStr(Status.dwCurrentState) + #13#10 +
+            'The service was not removed. Check ImageWriterSvc.log and the Windows Event Viewer.';
+          MessageBox(0, PChar(StatusMsg), 'Error', MB_OK or MB_ICONERROR);
+          Exit;
+        end;
+      end;
+
+      if DeleteService(ServiceHandle) then
+      begin
+        Result := True;
+        MessageBox(0, 'ImageWriter Pro Service stopped and uninstalled successfully.',
+          'Success', MB_OK or MB_ICONINFORMATION);
+      end
+      else
+      begin
+        LastErr := GetLastError;
+        MessageBox(0, PChar('Failed to delete service. Error: ' +
+          SysErrorMessage(LastErr) + ' (' + IntToStr(LastErr) + ')'),
+          'Error', MB_OK or MB_ICONERROR);
+      end;
+    finally
+      CloseServiceHandle(ServiceHandle);
     end;
-
-    CloseServiceHandle(ServiceHandle);
   finally
     CloseServiceHandle(SCManager);
   end;

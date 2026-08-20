@@ -142,6 +142,7 @@ type
     FLogFileName: string;
     FTaskbarList: ITaskbarList3;
     FTotalBytes: Int64;
+    FProgressTotalIsEstimate: Boolean; // Compressed stream size is not known until EOF
     FOperationSuccess: Boolean;
     FDebugMode: Boolean; // Enable detailed debug logging with --debug argument
     {$IFNDEF IMAGEWRITER_PRO}
@@ -626,7 +627,14 @@ procedure TMainForm.InitializeLogging;
 var
   LogDir: string;
 begin
-  LogDir := ExtractZLib.GetZLibPath + 'log\';
+  // Logs are per-user writable data, not executable DLL payloads.
+  LogDir := GetEnvironmentVariable('LOCALAPPDATA');
+  if LogDir = '' then
+    LogDir := GetEnvironmentVariable('APPDATA');
+  if LogDir <> '' then
+    LogDir := IncludeTrailingPathDelimiter(LogDir) + 'ImageWriter\Logs\'
+  else
+    LogDir := ExtractFilePath(ParamStr(0)) + 'log\';
   if not DirectoryExists(LogDir) then
     ForceDirectories(LogDir);
   FLogFileName := LogDir + 'ImageWriter_' + FormatDateTime('yyyymmdd', Now) + '.log';
@@ -643,8 +651,13 @@ end;
 
 procedure TMainForm.InitializeUI;
 begin
+  {$IFDEF IMAGEWRITER_PRO}
+  Application.Title := 'ImageWriter Pro';
+  Caption := 'ImageWriter Pro ' + AppVersion;
+  {$ELSE}
   Application.Title := 'ImageWriter';
   Caption := 'ImageWriter ' + AppVersion;
+  {$ENDIF}
   
   // Initialize Taskbar List for Windows 7+
   try
@@ -767,6 +780,7 @@ begin
   FServiceClient := nil;
   {$ENDIF}
   FOriginalPriority := NORMAL_PRIORITY_CLASS;
+  FProgressTotalIsEstimate := False;
   FQuietModeActive := False;
   FLastPartitionTableType := pttUnknown;
   FLastPartitionCount := 0;
@@ -797,7 +811,10 @@ begin
   
   {$IFDEF IMAGEWRITER_PRO}
   // Connect to Windows Service (no UAC required)
-  ConnectToService;
+  if IsProcessElevated then
+    HandleLog('Process is elevated; privileged operations will use direct access.', llDebug)
+  else
+    ConnectToService;
   {$ENDIF}
 
   // Set ready state
@@ -1026,17 +1043,20 @@ var
 {$ENDIF}
 begin
   {$IFDEF IMAGEWRITER_PRO}
-  // In Pro edition, use service
-  Response := SendWorkerCommand('GETDISKINFO|' + IntToStr(DiskNumber));
-  if (Response <> '') and (Pos('ERROR:', Response) <> 1) then
+  // A non-elevated Pro GUI delegates privileged queries to the service.
+  if not IsProcessElevated then
   begin
-    Lines := TStringList.Create;
-    try
-      Lines.Text := Response;
-      for i := 0 to Lines.Count - 1 do
-        HandleLog(Lines[i], llInfo);
-    finally
-      Lines.Free;
+    Response := SendWorkerCommand('GETDISKINFO|' + IntToStr(DiskNumber));
+    if (Response <> '') and (Pos('ERROR:', Response) <> 1) then
+    begin
+      Lines := TStringList.Create;
+      try
+        Lines.Text := Response;
+        for i := 0 to Lines.Count - 1 do
+          HandleLog(Lines[i], llInfo);
+      finally
+        Lines.Free;
+      end;
     end;
   end;
   // Fall through to run SMART / health analysis below.
@@ -1086,6 +1106,21 @@ begin
       HandleLog('=================================' + #13#10, llInfo);
       {$ENDIF} // IMAGEWRITER_PRO
 
+      {$IFDEF IMAGEWRITER_PRO}
+      if not IsProcessElevated then
+      begin
+        // WMI does not require elevation. Use it for the same basic health
+        // classification as the standard build, while raw disk operations stay
+        // inside the authenticated service. This also supplies ComboDevice's
+        // health icon, colour and tooltip in the non-elevated Pro GUI.
+        SMARTData := Default(TSMARTData);
+        ActualDiskSize := GetPhysicalDiskSize('\\.\PhysicalDrive' + IntToStr(DiskNumber));
+        FHealthManager.AnalyzeDiskHealth(DiskNumber, Info, False, SMARTData,
+          ActualDiskSize, False);
+        Exit;
+      end;
+      {$ENDIF}
+
       // Получить SMART данные и выполнить диагностику
       BenchMgr := TDeviceBenchmark.Create('\\.\PhysicalDrive' + IntToStr(DiskNumber));
       try
@@ -1104,6 +1139,14 @@ begin
       HandleLog('Performing basic health check without WMI data...' + #13#10, llInfo);
       {$ENDIF}
       
+      {$IFDEF IMAGEWRITER_PRO}
+      if not IsProcessElevated then
+      begin
+        HandleLog('Raw health checks skipped: the Pro GUI is not elevated.', llInfo);
+        Exit;
+      end;
+      {$ENDIF}
+
       // Попробовать получить SMART данные и выполнить базовую диагностику
       BenchMgr := TDeviceBenchmark.Create('\\.\PhysicalDrive' + IntToStr(DiskNumber));
       try
@@ -1183,12 +1226,26 @@ var
   Response: string;
   Lines: TStringList;
   i: Integer;
+  Line: string;
+  Level: TLogLevel;
+  Analyzer: TPartitionAnalyzer;
 {$ELSE}
 var
   Analyzer: TPartitionAnalyzer;
 {$ENDIF}
 begin
 {$IFDEF IMAGEWRITER_PRO}
+  if IsProcessElevated then
+  begin
+    Analyzer := TPartitionAnalyzer.Create(PartitionAnalyzerLog);
+    try
+      Analyzer.ShowAllPartitions(DevicePath, DiskSize);
+    finally
+      Analyzer.Free;
+    end;
+    Exit;
+  end;
+
   // Non-elevated Pro process cannot open physical drives for reading;
   // delegate to the service which runs as LocalSystem.
   Response := SendWorkerCommand('GETPARTITIONS|' + DevicePath + '|' + IntToStr(DiskSize));
@@ -1198,7 +1255,23 @@ begin
     try
       Lines.Text := Response;
       for i := 0 to Lines.Count - 1 do
-        HandleLog(Lines[i], llInfo);
+      begin
+        Line := Lines[i];
+        Level := llInfo;
+        // Newer services preserve the analyzer's severity. Plain lines remain
+        // supported for compatibility with an older installed service.
+        if (Length(Line) >= 8) and (Copy(Line, 1, 6) = 'IWLOG:') and
+           (Line[8] = '|') then
+        begin
+          case Line[7] of
+            'D': Level := llDebug;
+            'W': Level := llWarning;
+            'E': Level := llError;
+          end;
+          Delete(Line, 1, 8);
+        end;
+        HandleLog(Line, Level);
+      end;
     finally
       Lines.Free;
     end;
@@ -1352,15 +1425,29 @@ end;
 
 procedure TMainForm.ProcessPartitions(const filePath: string; TableType: TPartitionTableType; var Partitions: array of TPartitionEntry; PartitionCount: Integer);
 var
+  I: Integer;
   PartitionInfo: string;
+  SafePartitionCount: Integer;
   TableTypeName: string;
 begin
-  // Save partition info
+  // TPartitionEntry contains managed strings. Copying it with Move bypasses
+  // Delphi reference counting and leaves dangling string pointers after the
+  // source array goes out of scope.
+  SafePartitionCount := PartitionCount;
+  if SafePartitionCount < 0 then
+    SafePartitionCount := 0;
+  if SafePartitionCount > Length(Partitions) then
+    SafePartitionCount := Length(Partitions);
+  if SafePartitionCount > Length(FLastPartitions) then
+    SafePartitionCount := Length(FLastPartitions);
+
   FLastPartitionTableType := TableType;
-  FLastPartitionCount := PartitionCount;
-  
-  if PartitionCount > 0 then
-    Move(Partitions, FLastPartitions, SizeOf(TPartitionEntry) * PartitionCount);
+  FLastPartitionCount := SafePartitionCount;
+
+  for I := 0 to SafePartitionCount - 1 do
+    FLastPartitions[I] := Partitions[I];
+  for I := SafePartitionCount to High(FLastPartitions) do
+    FLastPartitions[I] := Default(TPartitionEntry);
   
   // Determine table type name
   case TableType of
@@ -1370,11 +1457,11 @@ begin
     TableTypeName := 'Unknown';
   end;
   
-  if PartitionCount > 0 then
+  if SafePartitionCount > 0 then
   begin
-    PartitionInfo := FormatPartitionInfo(Partitions, PartitionCount);
+    PartitionInfo := FormatPartitionInfo(Partitions, SafePartitionCount);
     HandleLog(PartitionInfo, llInfo);
-    HandleLog(Format('Successfully read %d partition(s) from %s table', [PartitionCount, TableTypeName]), llInfo);
+    HandleLog(Format('Successfully read %d partition(s) from %s table', [SafePartitionCount, TableTypeName]), llInfo);
   end
   else
     HandleLog(Format('No %s partitions found', [TableTypeName]), llWarning);
@@ -1577,6 +1664,13 @@ begin
   Result := StringReplace(Result, '<',  '&lt;',   [rfReplaceAll]);
   Result := StringReplace(Result, '>',  '&gt;',   [rfReplaceAll]);
   Result := StringReplace(Result, '"',  '&quot;', [rfReplaceAll]);
+
+  // HtmlViewer may collapse CR/LF inside a generated span even when the parent
+  // div requests preformatted whitespace. Convert every newline convention to
+  // explicit HTML breaks after escaping the message text.
+  Result := StringReplace(Result, #13#10, '<br>', [rfReplaceAll]);
+  Result := StringReplace(Result, #13, '<br>', [rfReplaceAll]);
+  Result := StringReplace(Result, #10, '<br>', [rfReplaceAll]);
 end;
 
 function TMainForm.FormatLogMessageHtml(const S: string): string;
@@ -1727,7 +1821,9 @@ begin
     '<div' + lineClass + '>' +
     '<span class="ts">[' + timestamp + ']</span> ' +
     '<span class="' + lvlClass + '">' + HtmlEncode(levelStr) + '</span> ' +
-    bodyHtml +
+    // HtmlViewer's SelectAll/CopyToClipboard path may omit the final text
+    // character in a block. Keep a trailing collapsible space as a sentinel.
+    bodyHtml + ' ' +
     '</div>'
   );
 
@@ -2059,18 +2155,21 @@ begin
   Result := 0;
   
   {$IFDEF IMAGEWRITER_PRO}
-  // In Pro edition, use service for privileged disk size query
-  try
-    Response := SendWorkerCommand('GETDISKSIZE|' + DevicePath);
-    Result := StrToInt64Def(Response, 0);
-    if Result > 0 then
-    begin
-      HandleLog('Disk size from service: ' + TFileOperations.BytesToHuman(Result) + ' (' + IntToStr(Result) + ' bytes)', llDebug);
-      Exit;
+  // Only a non-elevated Pro process needs the service for this query.
+  if not IsProcessElevated then
+  begin
+    try
+      Response := SendWorkerCommand('GETDISKSIZE|' + DevicePath);
+      Result := StrToInt64Def(Response, 0);
+      if Result > 0 then
+      begin
+        HandleLog('Disk size from service: ' + TFileOperations.BytesToHuman(Result) + ' (' + IntToStr(Result) + ' bytes)', llDebug);
+        Exit;
+      end;
+    except
+      on E: Exception do
+        HandleLog('Error getting disk size from service: ' + E.Message, llError);
     end;
-  except
-    on E: Exception do
-      HandleLog('Error getting disk size from service: ' + E.Message, llError);
   end;
   {$ENDIF}
   
@@ -2487,10 +2586,9 @@ end;
 // Helper: Build ComboDevice items from physical disk mapping
 procedure TMainForm.BuildDeviceComboItems(mapLetters, mapSize: TStringList);
 var
-  num, idx, i: Integer;
+  num, idx: Integer;
   numStr, letters: string;
   diskSize: Int64;
-  hasFixedDrive: Boolean;
 begin
   HandleLog('Building device list...', llDebug);
 
@@ -2503,29 +2601,17 @@ begin
     begin
       letters := mapLetters.Values[numStr];
 
-      // Check whether any associated drive is FIXED (non-removable with media).
-      // GetDriveType is always instant - does not access drive media.
-      // For FIXED drives we call GetPhysicalDiskSize (fast IOCTL, < 100ms).
-      // For REMOVABLE drives with no media the same IOCTL blocks 7-15 seconds,
-      // so we skip it and use the size already collected during the drive scan.
-      hasFixedDrive := False;
-      for i := 1 to Length(letters) do
-      begin
-        if CharInSet(letters[i], ['A'..'Z']) then
-          if GetDriveType(PChar(string(letters[i]) + ':\\')) = DRIVE_FIXED then
-          begin
-            hasFixedDrive := True;
-            Break;
-          end;
-      end;
-
-      if hasFixedDrive then
-        diskSize := GetPhysicalDiskSize('\\?\PhysicalDrive' + numStr)
-      else
-        diskSize := StrToInt64Def(mapSize.Values[numStr], 0);
-
+      // The mapped extent is only the size of one partition, not necessarily
+      // the capacity of the complete device. The disk is known to have media
+      // because at least one mounted extent was mapped above, so query the
+      // physical device for both fixed and removable drives.
+      diskSize := GetPhysicalDiskSize('\\?\PhysicalDrive' + numStr);
       if diskSize <= 0 then
+      begin
         diskSize := StrToInt64Def(mapSize.Values[numStr], 0);
+        HandleLog('Physical size unavailable for PhysicalDrive' + numStr +
+          '; using largest mapped partition extent', llDebug);
+      end;
 
       ComboDevice.Items.Add('#' + numStr + ' [' + letters + ':' + BytesShort(diskSize) + ']');
       HandleLog('Added to list: PhysicalDrive' + numStr + ' [' + letters + '] ' + TFileOperations.BytesToHuman(diskSize), llDebug);
@@ -2588,7 +2674,7 @@ begin
     ComboDeviceChange(nil);
   end
   else
-    HandleLog('No physical disks detected!', llWarning);
+    HandleLog('No removable physical disks are currently available.', llInfo);
 
   // Hide and destroy the loader overlay.
   if Assigned(FLoaderForm) then
@@ -2635,11 +2721,11 @@ end;
 
 procedure TMainForm.UpdateProgress(Progress: Int64);
 var
-  cnt64, totalBytes: Int64;
+  cnt64, taskbarProgress, totalBytes: Int64;
   percent: Integer;
   blocks: Int64;
   blockSize: Int64;
-  speed: Double;
+  speed, speedMB: Double;
   eta: Double;
   percentStr, etaStr, statusStr: string;
   ProgMgr: TProgressManager;
@@ -2687,14 +2773,27 @@ begin
           
           ProgressBar.MaxValue := 1000;
           percent := ProgMgr.CalculatePercent(blocks, cnt64, ProgressBar.MaxValue);
+          if FProgressTotalIsEstimate and (Progress >= totalBytes) then
+            percent := 990;
           ProgressBar.Progress := percent;
           
           // Update Windows 7+ taskbar
-          if Assigned(FTaskbarList) and (FTotalBytes > 0) then
-            FTaskbarList.SetProgressValue(Application.Handle, Progress, FTotalBytes);
+          if Assigned(FTaskbarList) and (totalBytes > 0) then
+          begin
+            taskbarProgress := Progress;
+            if FProgressTotalIsEstimate and (taskbarProgress >= totalBytes) then
+              taskbarProgress := (totalBytes * 99) div 100;
+            FTaskbarList.SetProgressValue(Application.Handle, taskbarProgress, totalBytes);
+          end;
           
           // Calculate speed and ETA
-          percentStr := IntToStr((percent * 100) div 1000) + '%';
+          if FProgressTotalIsEstimate and (Progress >= totalBytes) then
+          begin
+            percentStr := '99%+';
+            StatusBar.Panels[3].Text := 'Writing... (estimated size exceeded)';
+          end
+          else
+            percentStr := IntToStr((percent * 100) div 1000) + '%';
           if ProgMgr.CalculateSpeed(Progress, speed) and (speed > 0) and (Progress < totalBytes) then
           begin
             eta := ProgMgr.CalculateETA(Progress, speed);
@@ -2702,11 +2801,13 @@ begin
             statusStr := ProgMgr.FormatSpeed(speed);
             
             // Проверка скорости - предупреждение при низкой скорости
-            if (speed > 0) and (speed < FSpeedWarningThreshold) and (Progress > 1048576) then // После 1 МБ
+            speedMB := speed / (1024 * 1024);
+            if (speedMB > 0) and (speedMB < FSpeedWarningThreshold) and
+               (Progress > 1048576) then // После 1 МБ
             begin
               if (blocks mod 10000) = 0 then // Каждые 10000 блоков
                 HandleLog(Format('WARNING: Low write speed detected: %.2f MB/s (expected > %.1f MB/s)',
-                  [speed, FSpeedWarningThreshold]), llWarning);
+                  [speedMB, FSpeedWarningThreshold]), llWarning);
             end;
           end
           else
@@ -2800,6 +2901,7 @@ begin
   end;
 
   FTotalBytes := 0;
+  FProgressTotalIsEstimate := False;
   ProgressBar.Progress := 0;
   if FOperationSuccess then
   begin
@@ -3188,7 +3290,8 @@ var
   bzip2Stream: TBZip2InputStream;
   tarStream: TTarInputStream;
   sevenZipStream: TSevenZipInputStream;
-  diskSize, deviceSize, count: Int64;
+  diskSize, deviceSize, count, partitionExtentSize: Int64;
+  i: Integer;
 begin
   if MessageDlg(BuildWriteConfirmationMessage(inFile, ComboDevice.Text),
                 mtWarning, [mbYes, mbNo], 0) <> mrYes then
@@ -3205,6 +3308,7 @@ begin
   TOperationUIHelper.InitializeOperationUI(StatusBar, ProgressBar, 'Extracting & Writing...', 0, FTaskbarList);
   FCancelRequested := False;
   FOperationInProgress := True;
+  FProgressTotalIsEstimate := Format in [awfGZip, awfXZ, awfBZip2];
   UpdateButtonCaption;
 
   PrepareVolumeForWrite(devicePath);
@@ -3283,6 +3387,24 @@ begin
           diskSize := sevenZipStream.Size;
           HandleLog('7z file size: ' + TFileOperations.BytesToHuman(diskSize), llInfo);
         end;
+    end;
+
+    // Compression ratios are only rough estimates. The end of the last parsed
+    // partition provides a much better lower bound for raw disk-image formats.
+    if FProgressTotalIsEstimate and (FLastPartitionCount > 0) then
+    begin
+      partitionExtentSize := 0;
+      for i := 0 to FLastPartitionCount - 1 do
+        if (FLastPartitions[i].StartLBA + FLastPartitions[i].SizeInSectors) * 512 >
+           partitionExtentSize then
+          partitionExtentSize :=
+            (FLastPartitions[i].StartLBA + FLastPartitions[i].SizeInSectors) * 512;
+      if partitionExtentSize > diskSize then
+      begin
+        diskSize := partitionExtentSize;
+        HandleLog('Estimated uncompressed size adjusted from partition layout: ' +
+          TFileOperations.BytesToHuman(diskSize), llInfo);
+      end;
     end;
 
     // Clamp estimated/approximate sizes to device capacity (ZIP is exact, no clamp needed)
@@ -3760,8 +3882,6 @@ begin
       end;
     end;
   end
-  else
-    HandleLog('File type: Regular file', llInfo);
 end;
 
 function TMainForm.CheckDeviceSizeForWrite(const devicePath: string; fileSize: Int64): Boolean;
@@ -4268,13 +4388,12 @@ end;
 procedure TMainForm.LoadFileHistory;
 begin
   FSettingsManager.LoadFileHistory(EditIn);
-  
-  // Initialize with special devices if combobox is empty
-  if EditIn.Items.Count = 0 then
-  begin
+
+  // Pseudo-devices are permanent choices, independent of saved file history.
+  if EditIn.Items.IndexOf('/dev/random') < 0 then
     EditIn.Items.Add('/dev/random');
+  if EditIn.Items.IndexOf('/dev/zero') < 0 then
     EditIn.Items.Add('/dev/zero');
-  end;
 end;
 
 procedure TMainForm.SaveFileHistory;
@@ -4285,6 +4404,13 @@ end;
 procedure TMainForm.AddToFileHistory(const FilePath: string);
 begin
   FSettingsManager.AddToFileHistory(EditIn, FilePath);
+
+  // Adding a real path can trim the ComboBox to the history limit. Restore the
+  // permanent pseudo-devices if they were the items removed from the tail.
+  if EditIn.Items.IndexOf('/dev/random') < 0 then
+    EditIn.Items.Add('/dev/random');
+  if EditIn.Items.IndexOf('/dev/zero') < 0 then
+    EditIn.Items.Add('/dev/zero');
 end;
 
 procedure TMainForm.LoadSettings;
@@ -4306,6 +4432,7 @@ var
   BytesRead, BytesWritten: DWORD;
   TotalProcessed: Int64;
   LastError: DWORD;
+  ReachedEOF: Boolean;
 begin
   Result := False;
 
@@ -4315,6 +4442,8 @@ begin
     if Assigned(AppMainForm) then
       AppMainForm.HandleLog('Using ImageWriter Pro Service for write operation', llInfo);
     Result := GServiceWriteClient.WriteToDevice(OutFileName, InStream, BlockSize);
+    if not Result and Assigned(AppMainForm) then
+      AppMainForm.HandleLog('Service write failed: ' + GServiceWriteClient.LastError, llError);
     Exit;
   end;
 
@@ -4345,7 +4474,11 @@ begin
   GetMem(Buffer, BlockSize);
   try
     TotalProcessed := 0;
-    while (TotalSize = 0) or (TotalProcessed < TotalSize) do
+    ReachedEOF := False;
+    // TotalSize may only be an estimate for compressed formats. Always consume
+    // the source through EOF so XZ/GZIP/BZIP2 images cannot be truncated when
+    // their real expansion ratio differs from the estimate.
+    while True do
     begin
       // Process UI messages first to handle cancel requests
       Application.ProcessMessages;
@@ -4360,6 +4493,7 @@ begin
       BytesRead := InStream.Read(Buffer^, BlockSize);
       if BytesRead = 0 then
       begin
+        ReachedEOF := True;
         if Assigned(AppMainForm) then
           AppMainForm.HandleLog('Stream ended, read 0 bytes', llDebug);
         Break;
@@ -4403,7 +4537,7 @@ begin
 
     if Assigned(AppMainForm) then
       AppMainForm.HandleLog('Total bytes written: ' + TFileOperations.BytesToHuman(TotalProcessed), llInfo);
-    Result := (TotalProcessed > 0) and ((TotalSize = 0) or (TotalProcessed >= TotalSize));
+    Result := (TotalProcessed > 0) and ReachedEOF;
   finally
     FreeMem(Buffer);
     if OutHandle <> INVALID_HANDLE_VALUE then
@@ -5087,7 +5221,7 @@ var
   Response: string;
 {$ENDIF}
 begin
-  Result := '';
+  Result := 'ERROR: Service unavailable';
   
   {$IFDEF IMAGEWRITER_PRO}
   // Try service first (preferred, no UAC)
@@ -5098,14 +5232,21 @@ begin
       Result := Response;
       Exit;
     end;
+    if FServiceClient.LastError <> '' then
+      Result := 'ERROR: ' + FServiceClient.LastError
+    else
+      Result := 'ERROR: Service command failed';
+    HandleLog('Service command failed: ' + FServiceClient.LastError, llDebug);
+    Exit;
   end;
-  HandleLog('Service not connected, command failed: ' + Command, llError);
   {$ENDIF}
 end;
 
 // Connect to Windows Service (no UAC required)
 function TMainForm.ConnectToService: Boolean;
 {$IFDEF IMAGEWRITER_PRO}
+var
+  ConnectError: string;
 begin
   Result := False;
 
@@ -5144,7 +5285,12 @@ begin
     end
     else
     begin
-      HandleLog('Failed to connect to ImageWriter Pro Service (pipe not available)', llError);
+      ConnectError := FServiceClient.LastError;
+      if ConnectError = '' then
+        ConnectError := 'pipe not available';
+      HandleLog('Failed to connect to ImageWriter Pro Service: ' + ConnectError, llError);
+      if Pos('protected installation path', LowerCase(ConnectError)) > 0 then
+        HandleLog('Run the installed executable from %ProgramFiles%\ImageWriter\ImageWriterPro.exe.', llWarning);
       FreeAndNil(FServiceClient);
     end;
   except

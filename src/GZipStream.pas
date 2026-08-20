@@ -29,10 +29,11 @@ type
   TGZipInputStream = class(TStream)
   private
     FSourceFile: TFileStream;
+    FOwnsStream: Boolean;
     FDecompressor: TZDecompressionStream;
     FTotalBytesRead: Int64;
   public
-    constructor Create(SourceStream: TStream);
+    constructor Create(SourceStream: TStream; AOwnsStream: Boolean = False);
     destructor Destroy; override;
     function Read(var Buffer; Count: Longint): Longint; override;
     function Write(const Buffer; Count: Longint): Longint; override;
@@ -44,10 +45,11 @@ type
   TGZipOutputStream = class(TStream)
   private
     FTargetFile: TFileStream;
+    FOwnsStream: Boolean;
     FCompressor: TZCompressionStream;
     FTotalBytesWritten: Int64;
   public
-    constructor Create(TargetStream: TStream);
+    constructor Create(TargetStream: TStream; AOwnsStream: Boolean = False);
     destructor Destroy; override;
     function Read(var Buffer; Count: Longint): Longint; override;
     function Write(const Buffer; Count: Longint): Longint; override;
@@ -74,6 +76,7 @@ type
   TZipInputStream = class(TStream)
   private
     FSourceFile: TFileStream;
+    FOwnsStream: Boolean;
     FDecompressor: TZipDeflateStream;
     FTotalBytesRead: Int64;
     FUncompressedSize: Int64;
@@ -81,7 +84,7 @@ type
     FDataStartPos: Int64;
     FIsStored: Boolean;
   public
-    constructor Create(SourceStream: TStream);
+    constructor Create(SourceStream: TStream; AOwnsStream: Boolean = False);
     destructor Destroy; override;
     function Read(var Buffer; Count: Longint): Longint; override;
     function Write(const Buffer; Count: Longint): Longint; override;
@@ -94,6 +97,7 @@ type
   TZipOutputStream = class(TStream)
   private
     FTargetFile: TFileStream;
+    FOwnsStream: Boolean;
     FCompressor: TZCompressionStream;
     FTotalBytesWritten: Int64;
     FStartPos: Int64;
@@ -103,7 +107,8 @@ type
     procedure WriteZipHeader(const FileName: string);
     procedure WriteZipFooter;
   public
-    constructor Create(TargetStream: TStream; const FileName: string);
+    constructor Create(TargetStream: TStream; const FileName: string;
+      AOwnsStream: Boolean = False);
     destructor Destroy; override;
     function Read(var Buffer; Count: Longint): Longint; override;
     function Write(const Buffer; Count: Longint): Longint; override;
@@ -123,7 +128,7 @@ const
 
 { TGZipInputStream }
 
-constructor TGZipInputStream.Create(SourceStream: TStream);
+constructor TGZipInputStream.Create(SourceStream: TStream; AOwnsStream: Boolean);
 var
   gzHeader: array[0..9] of Byte;
   flags: Byte;
@@ -138,6 +143,7 @@ begin
   FTotalBytesRead := 0;
   
   FSourceFile := SourceStream as TFileStream;
+  FOwnsStream := AOwnsStream;
   
   // Read and validate GZIP header
   if FSourceFile.Read(gzHeader, 10) <> 10 then
@@ -178,14 +184,17 @@ begin
   if (flags and $02) <> 0 then
     FSourceFile.Seek(2, soFromCurrent);
     
-  // Create decompressor starting from current position
-  FDecompressor := TZDecompressionStream.Create(FSourceFile);
+  // The GZIP wrapper was consumed above, so the remaining stream begins with
+  // raw DEFLATE data. Negative windowBits tells zlib not to expect another
+  // zlib/GZIP header.
+  FDecompressor := TZDecompressionStream.Create(FSourceFile, -15);
 end;
 
 destructor TGZipInputStream.Destroy;
 begin
   FDecompressor.Free;
-  FSourceFile.Free;
+  if FOwnsStream then
+    FSourceFile.Free;
   inherited;
 end;
 
@@ -208,7 +217,7 @@ end;
 
 { TGZipOutputStream }
 
-constructor TGZipOutputStream.Create(TargetStream: TStream);
+constructor TGZipOutputStream.Create(TargetStream: TStream; AOwnsStream: Boolean);
 var
   gzHeader: array[0..9] of Byte;
 begin
@@ -220,6 +229,7 @@ begin
   FTotalBytesWritten := 0;
   
   FTargetFile := TargetStream as TFileStream;
+  FOwnsStream := AOwnsStream;
   
   // Write GZIP header
   gzHeader[0] := $1F; 
@@ -239,7 +249,8 @@ end;
 destructor TGZipOutputStream.Destroy;
 begin
   FCompressor.Free;
-  FTargetFile.Free;
+  if FOwnsStream then
+    FTargetFile.Free;
   inherited;
 end;
 
@@ -347,7 +358,7 @@ end;
 
 { TZipInputStream }
 
-constructor TZipInputStream.Create(SourceStream: TStream);
+constructor TZipInputStream.Create(SourceStream: TStream; AOwnsStream: Boolean);
 var
   signature: DWORD;
   version, flags, method: WORD;
@@ -368,6 +379,7 @@ begin
   FCompressedSize := 0;
   
   FSourceFile := SourceStream as TFileStream;
+  FOwnsStream := AOwnsStream;
   
   // Read ZIP local file header (PK\x03\x04)
   FSourceFile.Read(signature, 4);
@@ -432,7 +444,8 @@ destructor TZipInputStream.Destroy;
 begin
   if Assigned(FDecompressor) then
     FDecompressor.Free;
-  FSourceFile.Free;
+  if FOwnsStream then
+    FSourceFile.Free;
   inherited;
 end;
 
@@ -637,7 +650,8 @@ begin
   FTargetFile.Write(w0, 2);  // Comment length
 end;
 
-constructor TZipOutputStream.Create(TargetStream: TStream; const FileName: string);
+constructor TZipOutputStream.Create(TargetStream: TStream; const FileName: string;
+  AOwnsStream: Boolean);
 begin
   inherited Create;
   
@@ -649,6 +663,7 @@ begin
   FUncompressedSize := 0;
   
   FTargetFile := TargetStream as TFileStream;
+  FOwnsStream := AOwnsStream;
   
   // Write ZIP local file header
   WriteZipHeader(FileName);
@@ -665,7 +680,8 @@ begin
     FCrc32 := FCrc32 xor $FFFFFFFF;  // Finalize CRC
     WriteZipFooter;
   end;
-  FTargetFile.Free;
+  if FOwnsStream then
+    FTargetFile.Free;
   inherited;
 end;
 
