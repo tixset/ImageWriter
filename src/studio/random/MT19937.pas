@@ -177,29 +177,25 @@ begin
   System.randseed := OldRandSeed;     // restore system RandSeed
 end;
 
-// bug fixed 21.6.2000. 
-Function  RandInt_MT19937(Range: longint):longint;
-// EAX <- Range
-// Result -> EAX
-asm
-  PUSH  EAX
-  CALL  genrand_MT19937
-  POP   EDX
-  MUL   EDX
-  MOV   EAX,EDX
+// Maps an unsigned 32-bit MT result to [0, Range).  The former x86 assembler
+// used MUL and returned the high 32 bits of the product; UInt64 preserves that
+// exact operation on both Win32 and Win64.
+function RandInt_MT19937(Range: longint): longint;
+begin
+  if Range <= 0 then
+  begin
+    Result := 0;
+    Exit;
+  end;
+  Result := LongInt((UInt64(Cardinal(genrand_MT19937)) *
+    UInt64(Cardinal(Range))) shr 32);
 end;
 
 function RandFloat_MT19937: Double;
-const   Minus32: double = -32.0;
-asm
-  CALL    genrand_MT19937
-  PUSH    0
-  PUSH    EAX
-  FLD     Minus32
-  FILD    qword ptr [ESP]
-  ADD     ESP,8
-  FSCALE
-  FSTP    ST(1)
+begin
+  // Original assembler converted an unsigned 32-bit value and scaled it by
+  // 2^-32. Cardinal prevents sign extension on 64-bit builds.
+  Result := Cardinal(genrand_MT19937) * (1.0 / 4294967296.0);
 end;
 
 procedure FillBuffer_MT19937(Buffer : PChar; Length : Integer); // Fills a buffer.  Written by John Newbigin

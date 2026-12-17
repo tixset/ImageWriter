@@ -1,4 +1,4 @@
-# ImageWriter 2.3.0 — руководство и архитектура
+# ImageWriter 2.4.0.0 — руководство и архитектура
 
 [English version](README.md) · [Обзор репозитория](../README.md) · [Сборка](../BUILD_CONFIGURATION.md)
 
@@ -111,7 +111,7 @@ Pipe использует ACL уровня medium integrity. До обработ
 
 ## Состояние CLI
 
-CLI содержит команды `--list`, `--read`, `--write`, `--verify`, `--help` и `--version`. В версии 2.3.0 стабильными интерфейсами автоматизации следует считать только list/help/version.
+CLI содержит команды `--list`, `--read`, `--write`, `--verify`, `--help` и `--version`. В версии 2.4.0.0 стабильными интерфейсами автоматизации следует считать только list/help/version.
 
 Известные дефекты:
 

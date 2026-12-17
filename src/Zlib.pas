@@ -35,7 +35,7 @@ unit ZLib;
   present. If you prefer to link the legacy object modules, define
   `ZLIB_USE_OBJ` in your project (for example: -dZLIB_USE_OBJ).
 *}
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
   {$IFNDEF ZLIB_USE_OBJ}
     {$DEFINE ZLIB_USE_DLL}
   {$ENDIF}

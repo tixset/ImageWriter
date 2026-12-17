@@ -2,13 +2,13 @@
 
 interface
 
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
 uses windows, classes;
 {$ELSE}
 uses classes;
 {$ENDIF}
 
-const AppVersion = '2.3.0';
+const AppVersion = '2.4.0.0';
 
 type
 ProgressEvent = function (Progress : Int64; Error : DWORD) : Boolean of object;
@@ -26,7 +26,7 @@ function EndsWith(S : String; Ends : String; var Value : String) : Boolean;
 
 implementation
 
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
 // NOTE: DiskIO contains legacy Windows-95 16-bit thunk support. To keep the
 // project compatible with modern compilers and systems, `diskio` and its
 // dependent code are included only when `SUPPORT_16BIT` is defined. Leave
@@ -48,7 +48,7 @@ var
   Buffer: array[0..1023] of Char;
   Len: DWORD;
 begin
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
    ErrCode := Windows.GetLastError;
    // Get English error message using FormatMessage
    // LANG_ENGLISH = $0009, SUBLANG_ENGLISH_US = $0001, so MAKELANGID = $0409
@@ -105,7 +105,7 @@ begin
    end;
 end;
 
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
 function LoadDiskResource(Name : String) : String;
 var
    h : THandle;
@@ -361,7 +361,7 @@ begin
    end;
 end;
 
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
 
 function GetSize(h : THandle) : Int64;
 var
@@ -406,6 +406,10 @@ var
    h : THandle;
    Actual : DWORD;
    Actual2 : DWORD;
+   OpenError : DWORD;
+   WriteError : DWORD;
+   NativeDevicePath : String;
+   NativeWriteFallbackTried : Boolean;
 
    Buffer : String;
    i : Integer;
@@ -443,6 +447,8 @@ begin
    MagicZero   := False;
    MagicRandom := False;
    MagicNull   := False;
+   NativeDevicePath := '';
+   NativeWriteFallbackTried := False;
    // open the files....
    try
       if InFile = '/dev/zero' then
@@ -587,17 +593,26 @@ begin
             end
             else if StartsWith(OutFile, '\\?\', Value) then
             begin
-               // Use Win32 CreateFile for raw device access.
-               // NtOpenFile was used historically but fails with error 0 on modern Windows
-               // when another process briefly holds the disk (e.g. Windows mount manager).
-               // CreateFile with FILE_SHARE_READ|FILE_SHARE_WRITE is the correct approach.
-               h := CreateFile(PChar(OutFile), GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, 0);
+               // The volumes belonging to the disk have already been locked and
+               // dismounted by MainForm. Open the raw disk exclusively with
+               // full read/write access; a shared write-only handle can be
+               // accepted by CreateFile and rejected by the first WriteFile.
+               TLogUtils.Debug('Opening raw output device exclusively: ' + OutFile +
+                 '; access=GENERIC_READ|GENERIC_WRITE; share=NONE; flags=FILE_ATTRIBUTE_NORMAL');
+               NativeDevicePath := '\??\' + Value;
+               h := CreateFile(PChar(OutFile), GENERIC_READ or GENERIC_WRITE,
+                 0, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
                if h <> INVALID_HANDLE_VALUE then
                begin
+                  TLogUtils.Debug('Raw output device opened successfully');
                   OutBinFile.AssignHandle(h);
                end
                else
                begin
+                  OpenError := GetLastError;
+                  TLogUtils.Error('Raw output device open failed: Win32 error ' +
+                    IntToStr(OpenError) + ': ' + SysErrorMessage(OpenError));
+                  SetLastError(OpenError);
                   ShowError('opening device for write');
                   exit;
                end;
@@ -775,6 +790,47 @@ begin
             end
             else
             begin
+               WriteError := Windows.GetLastError;
+               // A storage filter can accept a Win32 raw-disk handle and deny
+               // its first write. Retry only before any data has reached the
+               // device, through the native namespace, with the same block.
+               if (WriteError = ERROR_ACCESS_DENIED) and (BytesOut = 0) and
+                  (NativeDevicePath <> '') and not NativeWriteFallbackTried then
+               begin
+                  NativeWriteFallbackTried := True;
+                  TLogUtils.Warning('First raw write was denied; retrying the same block through native path ' +
+                    NativeDevicePath);
+                  OutBinFile.Free;
+                  OutBinFile := TBinaryFile.Create;
+                  h := NTCreateFile(PChar(NativeDevicePath),
+                    GENERIC_READ or GENERIC_WRITE, 0, nil, OPEN_EXISTING,
+                    FILE_RANDOM_ACCESS, 0);
+                  if h <> INVALID_HANDLE_VALUE then
+                  begin
+                    OutBinFile.AssignHandle(h);
+                    Actual2 := OutBinFile.BlockWrite2(PChar(Buffer), Actual);
+                    if Actual2 = Actual then
+                    begin
+                      TLogUtils.Info('Native raw-device fallback accepted the first write block');
+                      if Actual2 = BlockSize then
+                        FullBlocksOut := FullBlocksOut + 1
+                      else
+                        HalfBlocksOut := HalfBlocksOut + 1;
+                      BytesOut := BytesOut + Actual2;
+                      if Assigned(Callback) then
+                        if Callback(BytesOut, 0) then
+                          Break;
+                      Inc(i);
+                      Continue;
+                    end;
+                    WriteError := Windows.GetLastError;
+                  end
+                  else
+                    WriteError := Windows.GetLastError;
+                  TLogUtils.Error('Native raw-device fallback failed: Win32 error ' +
+                    IntToStr(WriteError) + ': ' + SysErrorMessage(WriteError));
+                  SetLastError(WriteError);
+               end;
                if Windows.GetLastError > 0 then
                begin
                   ShowError('writing file');
@@ -810,12 +866,10 @@ begin
          end;
          // Final callback to ensure progress reaches 100%
          if Assigned(Callback) then
-         begin
             Callback(BytesOut, 0);
-            TLogUtils.Info('');
-         end;
-         TLogUtils.Info(IntToStr(FullBlocksIn)  + '+' + IntToStr(HalfBlocksIn)  + ' records in');
-         TLogUtils.Info(IntToStr(FullBlocksOut) + '+' + IntToStr(HalfBlocksOut) + ' records out');
+         TLogUtils.Info('Copy summary: input blocks=' + IntToStr(FullBlocksIn) +
+           ' full, ' + IntToStr(HalfBlocksIn) + ' partial; output blocks=' +
+           IntToStr(FullBlocksOut) + ' full, ' + IntToStr(HalfBlocksOut) + ' partial');
       finally
             if Assigned(OutBinFile) then
             begin

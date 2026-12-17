@@ -55,7 +55,7 @@ uses
   ArchiveHandler, WinBinFile;
 
 const
-  VERSION = '2.3.0';
+  VERSION = '2.4.0.0';
   DEFAULT_BLOCK_SIZE = 1024 * 1024; // 1MB
 
 var

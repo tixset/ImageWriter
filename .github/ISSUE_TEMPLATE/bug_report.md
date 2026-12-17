@@ -32,7 +32,7 @@ If applicable, add screenshots to help explain your problem.
 ## 🖥️ Environment
 
 - **OS:** [e.g., Windows 10 21H2, Windows 11 23H2]
-- **ImageWriter Version:** [e.g., 2.2.0]
+- **ImageWriter Version:** [e.g., 2.4.0.0]
 - **Architecture:** [32-bit / 64-bit]
 - **Installation Type:** [Portable / Installed]
 

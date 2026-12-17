@@ -58,8 +58,8 @@ echo Regenerating %RES_DIR%resources.rc
   echo.
   echo // Version information
   echo 1 VERSIONINFO
-  echo FILEVERSION 2,3,0,0
-  echo PRODUCTVERSION 2,3,0,0
+  echo FILEVERSION 2,4,0,0
+  echo PRODUCTVERSION 2,4,0,0
   echo FILEFLAGSMASK 0x3fL
   echo FILEFLAGS 0x0L
   echo FILEOS 0x40004L
@@ -72,12 +72,12 @@ echo Regenerating %RES_DIR%resources.rc
   echo         BEGIN
   echo             VALUE "CompanyName", "ImageWriter Project"
   echo             VALUE "FileDescription", "ImageWriter - Disk Image Writer/Reader"
-  echo             VALUE "FileVersion", "2.3.0.0"
+  echo             VALUE "FileVersion", "2.4.0.0"
   echo             VALUE "InternalName", "ImageWriter"
   echo             VALUE "LegalCopyright", "GPL v2 License"
   echo             VALUE "OriginalFilename", "ImageWriter.exe"
   echo             VALUE "ProductName", "ImageWriter"
-  echo             VALUE "ProductVersion", "2.3.0.0"
+  echo             VALUE "ProductVersion", "2.4.0.0"
   echo             VALUE "Comments", "Write disk images to USB drives and SD cards. Supports ZIP/GZIP streaming compression."
   echo         END
   echo     END
@@ -105,8 +105,8 @@ echo Regenerating %RES_DIR%resources_pro.rc
   echo.
   echo // Version information
   echo 1 VERSIONINFO
-  echo FILEVERSION 2,3,0,0
-  echo PRODUCTVERSION 2,3,0,0
+  echo FILEVERSION 2,4,0,0
+  echo PRODUCTVERSION 2,4,0,0
   echo FILEFLAGSMASK 0x3fL
   echo FILEFLAGS 0x0L
   echo FILEOS 0x40004L
@@ -119,12 +119,12 @@ echo Regenerating %RES_DIR%resources_pro.rc
   echo         BEGIN
   echo             VALUE "CompanyName", "ImageWriter Project"
   echo             VALUE "FileDescription", "ImageWriterPro - Disk Image Writer/Reader with UAC Support"
-  echo             VALUE "FileVersion", "2.3.0.0"
+  echo             VALUE "FileVersion", "2.4.0.0"
   echo             VALUE "InternalName", "ImageWriterPro"
   echo             VALUE "LegalCopyright", "GPL v2 License"
   echo             VALUE "OriginalFilename", "ImageWriterPro.exe"
   echo             VALUE "ProductName", "ImageWriterPro"
-  echo             VALUE "ProductVersion", "2.3.0.0"
+  echo             VALUE "ProductVersion", "2.4.0.0"
   echo             VALUE "Comments", "Write disk images to USB drives and SD cards. Supports network drives, ZIP/GZIP streaming compression, privilege separation."
   echo         END
   echo     END
@@ -135,5 +135,40 @@ echo Regenerating %RES_DIR%resources_pro.rc
   echo END
 )
 
-echo RC files regenerated successfully.
+rem The Delphi projects include the binary .res files directly. Rebuilding only
+rem the Pascal units leaves an old version resource in the executable, so always
+rem compile the regenerated RC files as part of this script.
+rem
+rem BRCC32 cannot process the project's 256px PNG icon and exits with
+rem "Allocate failed". CGRC delegates to the Windows SDK RC.EXE, which supports
+rem modern alpha-channel icons and produces a Delphi-compatible .res file.
+set "CGRC="
+for %%F in (cgrc.exe) do set "CGRC=%%~$PATH:F"
+if not defined CGRC if defined BDS if exist "%BDS%\bin\cgrc.exe" set "CGRC=%BDS%\bin\cgrc.exe"
+if not defined CGRC if exist "%ProgramFiles(x86)%\Embarcadero\Studio\23.0\bin\cgrc.exe" set "CGRC=%ProgramFiles(x86)%\Embarcadero\Studio\23.0\bin\cgrc.exe"
+if not defined CGRC for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\WOW6432Node\Embarcadero\BDS\23.0" /v RootDir 2^>nul ^| find "RootDir"') do if exist "%%B\bin\cgrc.exe" set "CGRC=%%B\bin\cgrc.exe"
+if not defined CGRC for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\Embarcadero\BDS\23.0" /v RootDir 2^>nul ^| find "RootDir"') do if exist "%%B\bin\cgrc.exe" set "CGRC=%%B\bin\cgrc.exe"
+if not defined CGRC (
+  echo ERROR: Delphi CGRC.EXE was not found.
+  echo Install the Windows SDK Resource Compiler in RAD Studio, or add ^<Delphi^>\bin to PATH.
+  exit /b 1
+)
+echo Using resource compiler: "%CGRC%"
+
+pushd "%RES_DIR%"
+"%CGRC%" resources.rc
+if errorlevel 1 (
+  popd
+  echo ERROR: Failed to compile resources.rc with the Windows SDK resource compiler.
+  exit /b 1
+)
+"%CGRC%" resources_pro.rc
+if errorlevel 1 (
+  popd
+  echo ERROR: Failed to compile resources_pro.rc with the Windows SDK resource compiler.
+  exit /b 1
+)
+popd
+
+echo RC and RES files regenerated successfully.
 endlocal

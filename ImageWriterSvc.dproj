@@ -50,7 +50,7 @@
     <PropertyGroup Condition="'$(Base)'!=''">
         <SanitizedProjectName>ImageWriterSvc</SanitizedProjectName>
         <DCC_ExeOutput>.\</DCC_ExeOutput>
-        <DCC_DcuOutput>.\obj\$(Config)</DCC_DcuOutput>
+        <DCC_DcuOutput>.\obj\$(Config)\$(Platform)\Service</DCC_DcuOutput>
         <DCC_UnitSearchPath>src;src\studio;src\studio\md5;src\studio\sha256;src\studio\random;src\managers;lib\HtmlViewer\source;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <DCC_Define>ZLIB_USE_DLL;IMAGEWRITER_PRO;$(DCC_Define)</DCC_Define>
         <DCC_Namespace>Vcl;Vcl.Imaging;Vcl.Touch;Vcl.Samples;Vcl.Shell;System;Xml;Data;Datasnap;Web;Soap;Winapi;System.Win;$(DCC_Namespace)</DCC_Namespace>
@@ -83,10 +83,12 @@
     <PropertyGroup Condition="'$(Cfg_1_Win32)'!=''">
         <BT_BuildType>Debug</BT_BuildType>
         <VerInfo_MajorVer>2</VerInfo_MajorVer>
-        <VerInfo_MinorVer>3</VerInfo_MinorVer>
-        <VerInfo_Release>0</VerInfo_Release>
-        <VerInfo_Build>0</VerInfo_Build>
-        <VerInfo_Keys>FileVersion=2.3.0.0;ProductVersion=2.3.0.0;LastCompiledTime=2026.08.06 13:12:53</VerInfo_Keys>
+        <VerInfo_MinorVer>4</VerInfo_MinorVer>
+        <VerInfo_Locale>1033</VerInfo_Locale>
+        <VerInfo_Keys>FileVersion=2.4.0.0;ProductVersion=2.4.0.0;LastCompiledTime=2026.08.06 13:12:53</VerInfo_Keys>
+        <Manifest_File>(None)</Manifest_File>
+        <VerInfo_IncludeVerInfo>true</VerInfo_IncludeVerInfo>
+        <AppDPIAwarenessMode>none</AppDPIAwarenessMode>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_1_Win64)'!=''">
         <BT_BuildType>Debug</BT_BuildType>
@@ -161,6 +163,10 @@
                 <Source>
                     <Source Name="MainSource">ImageWriterSvc.dpr</Source>
                 </Source>
+                <Excluded_Packages>
+                    <Excluded_Packages Name="$(BDSBIN)\dcloffice2k290.bpl">Microsoft Office 2000 Sample Automation Server Wrapper Components</Excluded_Packages>
+                    <Excluded_Packages Name="$(BDSBIN)\dclofficexp290.bpl">Microsoft Office XP Sample Automation Server Wrapper Components</Excluded_Packages>
+                </Excluded_Packages>
             </Delphi.Personality>
             <Platforms>
                 <Platform value="Win32">True</Platform>

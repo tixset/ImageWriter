@@ -62,9 +62,11 @@ end;
 
 function TUIHelper.CalculateBlockSize(Size: Int64): Int64;
 begin
-  // Auto-calculate block size based on size
+  // Auto-calculate block size based on size.  Service-backed writes are
+  // clamped to their IPC limit by MainForm; direct elevated writes retain the
+  // original 8 MiB setting used by the local writer.
   if Size >= 1024 * 1024 * 1024 then
-    Result := 8 * 1024 * 1024      // >= 1 GB: 8 MB blocks
+    Result := 8 * 1024 * 1024       // >= 1 GB: 8 MB blocks
   else if Size >= 100 * 1024 * 1024 then
     Result := 1024 * 1024          // >= 100 MB: 1 MB blocks
   else

@@ -3,7 +3,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078d4.svg)](https://www.microsoft.com/windows)
 [![Language](https://img.shields.io/badge/Language-Delphi%2012-ee1f35.svg)](https://www.embarcadero.com/products/delphi)
-[![Version](https://img.shields.io/badge/version-2.3.0-blue)](https://github.com/tixset/ImageWriter/releases)
+[![Version](https://img.shields.io/badge/version-2.4.0.0-blue)](https://github.com/tixset/ImageWriter/releases)
 [![Status](https://img.shields.io/badge/Status-Active-success.svg)](https://github.com/tixset/ImageWriter)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 

@@ -2,7 +2,7 @@
 
 interface
 
-{$IFDEF WIN32}
+{$IFDEF MSWINDOWS}
 uses windows, classes, sysutils, winbinfile;
 {$ELSE}
 uses classes, sysutils, UnixBinFile;

@@ -60,11 +60,11 @@ Do not merge the Standard and Pro DCU directories: stale units compiled without 
 
 - `resources/resources.rc` and `resources/resources_pro.rc` are the resource sources.
 - `resources/resources.RES` and `resources/resources_pro.RES` are compiled resources included by the two GUI `.dpr` files.
-- `resources/update_rc.bat` regenerates the RC text; a Windows resource compiler is still required to rebuild the `.RES` files.
+- `resources/update_rc.bat` regenerates the RC text and rebuilds both `.RES` files through Delphi's `cgrc.exe` and the Windows SDK resource compiler. This is required because `brcc32.exe` cannot compile the bundled 256px PNG icon.
 - Compression DLL payloads are embedded as `RCDATA` resources.
 - Payload provenance, hashes, and secure deployment are documented in
   `resources/README.md`.
-- Application version `2.3.0.0` is synchronized in `.dof`, `.dproj`, manifests, RC/RES files, CLI constants, and release documentation.
+- Application version `2.4.0.0` is synchronized in `.dof`, `.dproj`, manifests, RC/RES files, CLI constants, and release documentation.
 
 ## Secure Pro service installation
 

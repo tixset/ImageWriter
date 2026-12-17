@@ -354,7 +354,8 @@ begin
         end;
         if not ServiceChangeConfig(ServiceHandle, SERVICE_NO_CHANGE,
           SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, PChar(QuotedFilePath),
-          nil, nil, nil, nil, nil, PChar(SERVICE_DISPLAY_NAME)) then
+          nil, nil, nil, PChar('LocalSystem'), PChar(''),
+          PChar(SERVICE_DISPLAY_NAME)) then
         begin
           MessageBox(0, PChar('Failed to secure the existing service path. Error: ' +
             SysErrorMessage(GetLastError)), 'Error', MB_OK or MB_ICONERROR);

@@ -51,9 +51,16 @@ const
   HANDLE_MARKER_WORKER_LOCKED = $80000000; // High bit set = worker locked volume
   WM_REFRESH_DEVICES = WM_USER + 100; // Custom message for delayed device refresh
   WM_SCAN_DONE       = WM_USER + 101; // Posted by scan thread after Execute returns (safe to free)
+  WM_LOG_MESSAGE     = WM_USER + 102; // Background log line for HtmlLog
 
 type
   ULONGLONG = Int64;
+
+  TQueuedLogMessage = record
+    Text: string;
+    Level: TLogLevel;
+  end;
+  PQueuedLogMessage = ^TQueuedLogMessage;
 
   ITaskbarList3 = interface(IUnknown)
     ['{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}']
@@ -119,6 +126,7 @@ type
     procedure WMDeviceChange(var Msg: TMessage); message WM_DEVICECHANGE;
     procedure WMRefreshDevices(var Msg: TMessage); message WM_REFRESH_DEVICES;
     procedure WMScanDone(var Msg: TMessage); message WM_SCAN_DONE;
+    procedure WMLogMessage(var Msg: TMessage); message WM_LOG_MESSAGE;
     procedure FinishDeviceScan;
     procedure MenuItemSelectAllClick(Sender: TObject);
     procedure MenuItemCopyClick(Sender: TObject);
@@ -178,7 +186,7 @@ type
     FLogHTML: TStringList;      // One HTML fragment per log line (max 1000)
     FDarkMode: Boolean;         // True when system dark theme is active
     procedure RefreshTimerFired(Sender: TObject);
-    procedure HandleLogSimple(S: string); // For SetDebug compatibility
+    procedure HandleLogFromUtils(const S: string; Level: TLogLevel);
     procedure UpdateProgress(Progress: Int64);
     procedure ThreadCompleted(Sender: TObject);
     procedure ButtonBrowseClick(Sender: TObject);
@@ -235,6 +243,7 @@ type
     // HandleLog helpers
     procedure GetLogLevelFormat(Level: TLogLevel; out levelStr: string; out color: TColor);
     procedure WriteLogToFile(const LogLine: string);
+    procedure LogWriteFailureDiagnostics(ErrorCode: DWORD);
     procedure RebuildLogView;
     function HtmlEncode(const S: string): string;
     function FormatLogMessageHtml(const S: string): string;
@@ -360,10 +369,12 @@ type
     FBlockSize, FCount: Int64;
     FProgress: Int64;
     FSuccess: Boolean;
-    FLogMsg: string;
+    FFailureMessage: string;
+    FErrorCode: DWORD;
+    FServiceFailureAlreadyLogged: Boolean;
     FSavedProgress: TWriteProgressEvent; // restored in finally
     procedure SyncProgress;
-    procedure SyncLog;
+    procedure SyncFailure;
     procedure DoCompleted;
     procedure OnServiceProgress(BytesWritten: Int64);
   protected
@@ -446,6 +457,23 @@ var
   GServiceWriteClient: TServiceClient = nil;
 
 {$IFDEF IMAGEWRITER_PRO}
+function ExtractWin32ErrorCode(const Text: string): DWORD;
+var
+  MarkerPos, DigitStart, DigitEnd: Integer;
+begin
+  Result := ERROR_SUCCESS;
+  MarkerPos := Pos('win32 error ', LowerCase(Text));
+  if MarkerPos = 0 then
+    Exit;
+  DigitStart := MarkerPos + Length('win32 error ');
+  DigitEnd := DigitStart;
+  while (DigitEnd <= Length(Text)) and CharInSet(Text[DigitEnd], ['0'..'9']) do
+    Inc(DigitEnd);
+  if DigitEnd > DigitStart then
+    Result := StrToIntDef(Copy(Text, DigitStart, DigitEnd - DigitStart),
+      ERROR_SUCCESS);
+end;
+
 constructor TServiceWriteThread.Create(Owner: TMainForm;
   const InFile, OutFile: string; BlockSize, Count: Int64);
 begin
@@ -458,6 +486,8 @@ begin
   FCount     := Count;
   FSuccess   := False;
   FProgress  := 0;
+  FErrorCode := ERROR_SUCCESS;
+  FServiceFailureAlreadyLogged := False;
 end;
 
 procedure TServiceWriteThread.SyncProgress;
@@ -466,16 +496,27 @@ begin
     FOwner.UpdateProgress(FProgress);
 end;
 
-procedure TServiceWriteThread.SyncLog;
+procedure TServiceWriteThread.SyncFailure;
 begin
-  if Assigned(FOwner) then
-    FOwner.HandleLog(FLogMsg, llError);
+  if Assigned(FOwner) and (FFailureMessage <> '') then
+    FOwner.HandleLog(FFailureMessage, llError);
 end;
 
 procedure TServiceWriteThread.DoCompleted;
 begin
   if Assigned(FOwner) then
   begin
+    // A False result from StreamingCopyToDevice is not an exception.  Report it
+    // before the volume is restored so the reason cannot be hidden by cleanup.
+    if not FSuccess then
+    begin
+      if FFailureMessage = '' then
+        FFailureMessage := 'Image write failed without an error description.';
+      if not FServiceFailureAlreadyLogged then
+        SyncFailure;
+      if FErrorCode <> ERROR_SUCCESS then
+        FOwner.LogWriteFailureDiagnostics(FErrorCode);
+    end;
     FOwner.FOperationSuccess := FSuccess;
     FOwner.FOperationInProgress := False;
     FOwner.ThreadCompleted(Self);
@@ -502,6 +543,9 @@ var
   totalSize: Int64;
 begin
   FSuccess := False;
+  FFailureMessage := '';
+  FErrorCode := ERROR_SUCCESS;
+  FServiceFailureAlreadyLogged := False;
 
   // Override the service progress callback for the duration of this write.
   // Save the previous callback (used by archive writes) and restore it afterwards.
@@ -518,16 +562,32 @@ begin
         totalSize := fileStream.Size;
         if (FCount > 0) and (FCount * FBlockSize < totalSize) then
           totalSize := FCount * FBlockSize;
-        if StreamingCopyToDevice(fileStream, FOutFile, FBlockSize, totalSize) and not Terminated then
-          FSuccess := True;
+        FSuccess := StreamingCopyToDevice(fileStream, FOutFile, FBlockSize,
+          totalSize) and not Terminated;
+        if not FSuccess then
+        begin
+          if Terminated then
+            FFailureMessage := 'Image write cancelled by user.'
+          else if Assigned(GServiceWriteClient) and
+                  (GServiceWriteClient.LastError <> '') then
+          begin
+            // The service response has already been logged verbatim. Retain
+            // its error code for storage-stack diagnostics without repeating
+            // a multi-line error as a second GUI event.
+            FFailureMessage := 'Image write failed by the privileged service.';
+            FErrorCode := ExtractWin32ErrorCode(GServiceWriteClient.LastError);
+            FServiceFailureAlreadyLogged := True;
+          end
+          else
+            FFailureMessage := 'Image write failed: the privileged service returned no error description.';
+        end;
       finally
         fileStream.Free;
       end;
     except
       on E: Exception do
       begin
-        FLogMsg := 'Error during service write: ' + E.ClassName + ': ' + E.Message;
-        try Synchronize(SyncLog); except end;
+        FFailureMessage := 'Error during service write: ' + E.ClassName + ': ' + E.Message;
       end;
     end;
   finally
@@ -555,6 +615,7 @@ begin
   FStopType := StopType;
   FFinished := False;
   FSuccess := True;
+  FError := ERROR_SUCCESS;
   FBlocksProcessed := 0;
   // NOTE: Do NOT call Start here. TThread.AfterConstruction is called
   // automatically after the constructor returns and would call InternalStart
@@ -572,6 +633,14 @@ procedure TDDThread.DoCompleted;
 begin
   if Assigned(FOwner) then
   begin
+    if not FSuccess then
+    begin
+      if FExceptionMessage = '' then
+        FExceptionMessage := 'Image operation failed.';
+      FOwner.HandleLog(FExceptionMessage, llError);
+      if FOwner.FIsWriteMode then
+        FOwner.LogWriteFailureDiagnostics(FError);
+    end;
     FOwner.FOperationSuccess := FSuccess;
     FOwner.ThreadCompleted(FOwner);
   end;
@@ -580,7 +649,13 @@ end;
 function TDDThread.Callback(Progress: Int64; Error: DWORD): Boolean;
 begin
   FProgress := Progress;
-  FError := Error;
+  if Error <> ERROR_SUCCESS then
+  begin
+    FError := Error;
+    FSuccess := False;
+    FExceptionMessage := 'Disk I/O failed: Win32 error ' + IntToStr(Error) +
+      ': ' + SysErrorMessage(Error);
+  end;
   
   // Calculate blocks from bytes
   if FBlockSize > 0 then
@@ -590,7 +665,7 @@ begin
     Synchronize(SyncProgress);
   except
   end;
-  Result := Terminated;
+  Result := Terminated or (Error <> ERROR_SUCCESS);
 end;
 
 procedure TDDThread.Execute;
@@ -645,7 +720,9 @@ begin
   FLogHTML.Clear;
   RebuildLogView;
 
-  SetDebug(HandleLogSimple);
+  // Receive the original severity from LogUtils.  The old SetDebug adapter
+  // only accepted text and converted every low-level error to INFO.
+  TLogUtils.SetLogCallback(HandleLogFromUtils);
   HandleLog('Log file: ' + FLogFileName + #13#10, llDebug);
 end;
 
@@ -875,7 +952,7 @@ begin
   FSettingsManager.Free;
   FHealthManager.Free;
   
-  SetDebug(nil);
+  TLogUtils.SetLogCallback(nil);
   FreeAndNil(FLogHTML);
 end;
 
@@ -1188,6 +1265,11 @@ begin
     ShowMessage('Please select a device first');
     Exit;
   end;
+  if FHealthManager.GetStatus(DiskNumber) = dhsUnknown then
+  begin
+    HandleLog('Health Report requested: starting on-demand device diagnostics...', llInfo);
+    GetDiskInfoWMI(DiskNumber);
+  end;
   ShowMessage(FHealthManager.BuildHealthReport(DiskNumber));
 end;
 
@@ -1326,13 +1408,9 @@ begin
 end;
 
 procedure TMainForm.UpdateDeviceInfo;
-var
-  devPath: string;
 begin
   if ComboDevice.ItemIndex < 0 then
     Exit;
-
-  devPath := GetDevicePath(ComboDevice.ItemIndex);
 end;
 
 procedure TMainForm.ButtonRefreshClick(Sender: TObject);
@@ -1508,7 +1586,7 @@ begin
   if (filePath <> '') and FileExists(filePath) then
   begin
     HandleLog('Selected file: ' + filePath, llInfo);
-    HandleLog('Drive type: ' + GetDriveTypeString(filePath), llInfo);
+    HandleLog('Source-file drive type: ' + GetDriveTypeString(filePath), llInfo);
     
     // Detect archive type first
     archiveType := TArchiveHandler.DetectArchiveType(filePath);
@@ -1544,36 +1622,32 @@ begin
           PartitionTableType := DetectPartitionTableType(filePath);
         end;
         
-        HandleLog('Detection result: ' + IntToStr(Ord(PartitionTableType)), llDebug);
-        
         case PartitionTableType of
           pttMBR:
             begin
-              HandleLog('Partition table: MBR detected', llInfo);
+              HandleLog('Partition-table detector result: MBR', llInfo);
               
               if archiveType <> atNone then
                 PartitionCount := TArchivePartitionReader.ParseMBRPartitionsFromArchive(filePath, archiveType, Partitions)
               else
                 PartitionCount := ParseMBRPartitions(filePath, Partitions);
                 
-              HandleLog('Parsed partitions count: ' + IntToStr(PartitionCount), llDebug);
               ProcessPartitions(filePath, PartitionTableType, Partitions, PartitionCount);
             end;
           pttGPT:
             begin
-              HandleLog('Partition table: GPT detected', llInfo);
+              HandleLog('Partition-table detector result: GPT', llInfo);
               
               if archiveType <> atNone then
                 PartitionCount := TArchivePartitionReader.ParseGPTPartitionsFromArchive(filePath, archiveType, Partitions)
               else
                 PartitionCount := ParseGPTPartitions(filePath, Partitions);
                 
-              HandleLog('Parsed partitions count: ' + IntToStr(PartitionCount), llDebug);
               ProcessPartitions(filePath, PartitionTableType, Partitions, PartitionCount);
             end;
           pttUnknown:
             begin
-              HandleLog('Partition table: Not detected or unsupported format', llWarning);
+              HandleLog('Partition-table detector result: no supported table found', llWarning);
               FLastPartitionTableType := pttUnknown;
               FLastPartitionCount := 0;
             end;
@@ -1771,21 +1845,413 @@ begin
   end;
 end;
 
+procedure TMainForm.LogWriteFailureDiagnostics(ErrorCode: DWORD);
+type
+  TDiskAttributes = packed record
+    Version: DWORD;
+    Reserved1: DWORD;
+    Attributes: UInt64;
+  end;
+const
+  IOCTL_DISK_IS_WRITABLE = $00070024;
+  IOCTL_DISK_GET_DISK_ATTRIBUTES = $000700F0;
+  DISK_ATTRIBUTE_OFFLINE = UInt64(1);
+  DISK_ATTRIBUTE_READ_ONLY = UInt64(2);
+var
+  Reg: TRegistry;
+  DeviceHandle: THandle;
+  BytesReturned, IoError, PolicyValue: DWORD;
+  Attributes: TDiskAttributes;
+  Writable, HasDwDevGuard, HasDwProt, HasSpiderG3: Boolean;
+  RawProbeSkipped: Boolean;
+  HasStoragePolicy, HasRemovablePolicy, HasUserRemovablePolicy,
+    HasBitLockerPolicy: Boolean;
+  FilterDrivers, StorageUpperFilters, StorageLowerFilters: string;
+  ThirdPartyStackFilters: string;
+  DrWebAttachedToStorageStack, AcronisAttachedToStorageStack: Boolean;
+
+  function KeyExists(const KeyName: string): Boolean;
+  begin
+    Reg.RootKey := HKEY_LOCAL_MACHINE;
+    Result := Reg.KeyExists(KeyName);
+  end;
+
+  function ReadPolicyDword(const KeyName, ValueName: string;
+    out Value: DWORD): Boolean;
+  begin
+    Result := False;
+    Value := 0;
+    Reg.RootKey := HKEY_LOCAL_MACHINE;
+    if Reg.OpenKeyReadOnly(KeyName) then
+    try
+      if Reg.ValueExists(ValueName) then
+      begin
+        Value := DWORD(Reg.ReadInteger(ValueName));
+        Result := True;
+      end;
+    finally
+      Reg.CloseKey;
+    end;
+  end;
+
+  procedure AppendFilter(const ServiceName: string);
+  begin
+    if KeyExists('SYSTEM\CurrentControlSet\Services\' + ServiceName) then
+    begin
+      if FilterDrivers <> '' then
+        FilterDrivers := FilterDrivers + ', ';
+      FilterDrivers := FilterDrivers + ServiceName;
+    end;
+  end;
+
+  function ReadRegistryMultiString(const RootKey: HKEY; const KeyName,
+    ValueName: string): string;
+  var
+    Key: HKEY;
+    Data: TBytes;
+    DataSize, DataType: DWORD;
+    CharCount, I: Integer;
+  begin
+    Result := '';
+    Key := 0;
+    if RegOpenKeyEx(RootKey, PChar(KeyName), 0, KEY_READ, Key) <> ERROR_SUCCESS then
+      Exit;
+    try
+      // Disk UpperFilters/LowerFilters are REG_MULTI_SZ. The TRegistry
+      // convenience readers reject this type, so query the raw UTF-16 data.
+      DataType := 0;
+      DataSize := 0;
+      if RegQueryValueEx(Key, PChar(ValueName), nil, @DataType, nil,
+        @DataSize) <> ERROR_SUCCESS then
+        Exit;
+      if DataType <> REG_MULTI_SZ then
+      begin
+        Result := '<unexpected registry type ' + IntToStr(DataType) + '>';
+        Exit;
+      end;
+      if DataSize = 0 then
+        Exit;
+      SetLength(Data, DataSize);
+      if RegQueryValueEx(Key, PChar(ValueName), nil, @DataType, @Data[0],
+        @DataSize) <> ERROR_SUCCESS then
+      begin
+        Result := '<Win32 error ' + IntToStr(GetLastError) + '>';
+        Exit;
+      end;
+      CharCount := DataSize div SizeOf(Char);
+      SetString(Result, PChar(@Data[0]), CharCount);
+      for I := 1 to Length(Result) do
+        if Result[I] = #0 then
+          Result[I] := ',';
+      Result := Trim(Result);
+      while (Result <> '') and (Result[Length(Result)] = ',') do
+        Delete(Result, Length(Result), 1);
+    finally
+      RegCloseKey(Key);
+    end;
+  end;
+
+  function IsMicrosoftStorageFilter(const ServiceName: string): Boolean;
+  begin
+    Result := SameText(ServiceName, 'partmgr') or
+      SameText(ServiceName, 'EhStorClass') or
+      SameText(ServiceName, 'disk') or
+      SameText(ServiceName, 'mountmgr') or
+      SameText(ServiceName, 'WdFilter');
+  end;
+
+  function FilterCategory(const ServiceName, DisplayName, ImagePath: string): string;
+  var
+    Metadata: string;
+  begin
+    Metadata := UpperCase(ServiceName + ' ' + DisplayName + ' ' + ImagePath);
+    if Pos('ACRONIS', Metadata) > 0 then
+      Result := 'backup/storage management (Acronis)'
+    else if (Pos('DR.WEB', Metadata) > 0) or (Pos('DWDEVGUARD', Metadata) > 0) then
+      Result := 'antivirus/device control (Dr.Web)'
+    else if (Pos('KASPERSKY', Metadata) > 0) or (Pos('KLIF', Metadata) > 0) then
+      Result := 'antivirus/device control (Kaspersky)'
+    else if (Pos('DLP', Metadata) > 0) or (Pos('SYMANTEC', Metadata) > 0) or
+      (Pos('MCAFEE', Metadata) > 0) then
+      Result := 'endpoint security/DLP'
+    else if (Pos('CRYPT', Metadata) > 0) or (Pos('ENCRYPT', Metadata) > 0) then
+      Result := 'encryption'
+    else
+      Result := 'unclassified third-party storage filter';
+  end;
+
+  procedure AnalyzeStackFilters(const FilterList, StackLevel: string);
+  var
+    Names: TStringList;
+    I, StartMode: Integer;
+    ServiceName, DisplayName, ImagePath, Category: string;
+  begin
+    if FilterList = '' then
+      Exit;
+    if FilterList[1] = '<' then
+      Exit;
+    Names := TStringList.Create;
+    try
+      Names.StrictDelimiter := True;
+      Names.Delimiter := ',';
+      Names.DelimitedText := FilterList;
+      for I := 0 to Names.Count - 1 do
+      begin
+        ServiceName := Trim(Names[I]);
+        if ServiceName = '' then
+          Continue;
+        if IsMicrosoftStorageFilter(ServiceName) then
+        begin
+          HandleLog('Storage filter ' + ServiceName + ' (' + StackLevel +
+            '): Windows component', llDebug);
+          Continue;
+        end;
+
+        DisplayName := '';
+        ImagePath := '';
+        StartMode := -1;
+        Reg.RootKey := HKEY_LOCAL_MACHINE;
+        if Reg.OpenKeyReadOnly('SYSTEM\CurrentControlSet\Services\' + ServiceName) then
+        try
+          if Reg.ValueExists('DisplayName') then
+            DisplayName := Reg.ReadString('DisplayName');
+          if Reg.ValueExists('ImagePath') then
+            ImagePath := Reg.ReadString('ImagePath');
+          if Reg.ValueExists('Start') then
+            StartMode := Reg.ReadInteger('Start');
+        finally
+          Reg.CloseKey;
+        end;
+        Category := FilterCategory(ServiceName, DisplayName, ImagePath);
+        HandleLog('Third-party disk filter detected: service=' + ServiceName +
+          '; stack=' + StackLevel + '; display name=' + IfThen(DisplayName <> '',
+          DisplayName, '<not available>') + '; category=' + Category +
+          '; Start=' + IntToStr(StartMode) + '; ImagePath=' + ImagePath, llWarning);
+        if ThirdPartyStackFilters <> '' then
+          ThirdPartyStackFilters := ThirdPartyStackFilters + '; ';
+        ThirdPartyStackFilters := ThirdPartyStackFilters + ServiceName +
+          ' (' + Category + ')';
+        if Pos('ACRONIS', UpperCase(ServiceName + ' ' + DisplayName + ' ' + ImagePath)) > 0 then
+          AcronisAttachedToStorageStack := True;
+      end;
+    finally
+      Names.Free;
+    end;
+  end;
+begin
+  HandleLog('=== Raw disk write failure diagnostics ===', llError);
+  HandleLog('Win32 error ' + IntToStr(ErrorCode) + ': ' +
+    SysErrorMessage(ErrorCode), llError);
+  HandleLog('Target: ' + FDevicePath + '; elevated=' +
+    BoolToStr(IsProcessElevated, True), llDebug);
+
+  RawProbeSkipped := False;
+  {$IFDEF IMAGEWRITER_PRO}
+  if not IsProcessElevated then
+  begin
+    // The Pro GUI is intentionally non-elevated. The service already supplied
+    // its raw-handle diagnostics, so a second local open would only produce a
+    // misleading access-denied warning.
+    RawProbeSkipped := True;
+    DeviceHandle := INVALID_HANDLE_VALUE;
+    HandleLog('GUI raw-device probe skipped (non-elevated Pro client); ' +
+      'service diagnostics above are authoritative.', llDebug);
+  end
+  else
+  {$ENDIF}
+    DeviceHandle := CreateFile(PChar(FDevicePath), GENERIC_READ,
+      FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL, 0);
+  if DeviceHandle <> INVALID_HANDLE_VALUE then
+  try
+    BytesReturned := 0;
+    SetLastError(ERROR_SUCCESS);
+    Writable := DeviceIoControl(DeviceHandle, IOCTL_DISK_IS_WRITABLE,
+      nil, 0, nil, 0, BytesReturned, nil);
+    IoError := GetLastError;
+    HandleLog('IOCTL_DISK_IS_WRITABLE=' + BoolToStr(Writable, True) +
+      IfThen(Writable, '', ' (Win32 error ' + IntToStr(IoError) + ')'), llDebug);
+
+    FillChar(Attributes, SizeOf(Attributes), 0);
+    Attributes.Version := SizeOf(Attributes);
+    BytesReturned := 0;
+    if DeviceIoControl(DeviceHandle, IOCTL_DISK_GET_DISK_ATTRIBUTES,
+      @Attributes, SizeOf(Attributes), @Attributes, SizeOf(Attributes),
+      BytesReturned, nil) then
+      HandleLog('Disk attributes: 0x' + IntToHex(Int64(Attributes.Attributes), 16) +
+        '; readonly=' + BoolToStr((Attributes.Attributes and DISK_ATTRIBUTE_READ_ONLY) <> 0, True) +
+        '; offline=' + BoolToStr((Attributes.Attributes and DISK_ATTRIBUTE_OFFLINE) <> 0, True), llDebug)
+    else
+      HandleLog('Disk attributes query failed: Win32 error ' +
+        IntToStr(GetLastError), llWarning);
+  finally
+    CloseHandle(DeviceHandle);
+  end
+  else if not RawProbeSkipped then
+    HandleLog('Diagnostic device open failed: Win32 error ' +
+      IntToStr(GetLastError), llWarning);
+
+  HasDwDevGuard := False;
+  HasDwProt := False;
+  HasSpiderG3 := False;
+  HasStoragePolicy := False;
+  HasRemovablePolicy := False;
+  HasUserRemovablePolicy := False;
+  HasBitLockerPolicy := False;
+  FilterDrivers := '';
+  StorageUpperFilters := '';
+  StorageLowerFilters := '';
+  ThirdPartyStackFilters := '';
+  DrWebAttachedToStorageStack := False;
+  AcronisAttachedToStorageStack := False;
+  Reg := TRegistry.Create(KEY_READ);
+  try
+    HasDwDevGuard := KeyExists('SYSTEM\CurrentControlSet\Services\DwDevGuard');
+    HasDwProt := KeyExists('SYSTEM\CurrentControlSet\Services\DwProt');
+    HasSpiderG3 := KeyExists('SYSTEM\CurrentControlSet\Services\SpiderG3');
+    AppendFilter('DwDevGuard');
+    AppendFilter('DwProt');
+    AppendFilter('SpiderG3');
+    AppendFilter('WdFilter');
+    AppendFilter('edpa');
+    AppendFilter('klif');
+    AppendFilter('klflt');
+    AppendFilter('SophosED');
+    AppendFilter('cbfltfs4');
+
+    // These class filters are attached directly to the disk stack. Unlike a
+    // mere installed application, their presence is concrete evidence that
+    // they can inspect or deny this raw PhysicalDrive request.
+    StorageUpperFilters := ReadRegistryMultiString(HKEY_LOCAL_MACHINE,
+      'SYSTEM\CurrentControlSet\Control\Class\' +
+      '{4D36E967-E325-11CE-BFC1-08002BE10318}', 'UpperFilters');
+    StorageLowerFilters := ReadRegistryMultiString(HKEY_LOCAL_MACHINE,
+      'SYSTEM\CurrentControlSet\Control\Class\' +
+      '{4D36E967-E325-11CE-BFC1-08002BE10318}', 'LowerFilters');
+    DrWebAttachedToStorageStack :=
+      (Pos('DWDEVGUARD', UpperCase(StorageUpperFilters)) > 0) or
+      (Pos('DWDEVGUARD', UpperCase(StorageLowerFilters)) > 0);
+    AnalyzeStackFilters(StorageUpperFilters, 'UpperFilters');
+    AnalyzeStackFilters(StorageLowerFilters, 'LowerFilters');
+    HasStoragePolicy := ReadPolicyDword(
+      'SYSTEM\CurrentControlSet\Control\StorageDevicePolicies',
+      'WriteProtect', PolicyValue) and (PolicyValue <> 0);
+    HasRemovablePolicy := KeyExists(
+      'SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices');
+    Reg.RootKey := HKEY_CURRENT_USER;
+    HasUserRemovablePolicy := Reg.KeyExists(
+      'SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices');
+    HasBitLockerPolicy := ReadPolicyDword(
+      'SOFTWARE\Policies\Microsoft\FVE', 'RDVDenyWriteAccess',
+      PolicyValue) and (PolicyValue <> 0);
+  finally
+    Reg.Free;
+  end;
+
+  HandleLog('StorageDevicePolicies WriteProtect=' +
+    BoolToStr(HasStoragePolicy, True) +
+    '; computer RemovableStorageDevices policy key=' +
+    BoolToStr(HasRemovablePolicy, True) +
+    '; user RemovableStorageDevices policy key=' +
+    BoolToStr(HasUserRemovablePolicy, True) +
+    '; BitLocker removable-write policy=' +
+    BoolToStr(HasBitLockerPolicy, True), llDebug);
+  if FilterDrivers <> '' then
+    HandleLog('Registered endpoint/security services (not proof of interception): ' +
+      FilterDrivers, llDebug);
+  HandleLog('Disk-class UpperFilters: ' + IfThen(StorageUpperFilters <> '',
+    StorageUpperFilters, '<none>'), llDebug);
+  HandleLog('Disk-class LowerFilters: ' + IfThen(StorageLowerFilters <> '',
+    StorageLowerFilters, '<none>'), llDebug);
+  if DrWebAttachedToStorageStack and AcronisAttachedToStorageStack then
+  begin
+    HandleLog('DIAGNOSIS: multiple third-party disk filters are attached: ' +
+      'Dr.Web Device Guard and Acronis Storage Filter Management. Windows ' +
+      'does not identify which individual filter returned ERROR_ACCESS_DENIED.', llError);
+    HandleLog('RESOLUTION: add ImageWriter to the Dr.Web allow list and the ' +
+      'Acronis Active Protection whitelist. Test one protection component at ' +
+      'a time; do not leave either protection disabled.', llWarning);
+  end
+  else if DrWebAttachedToStorageStack then
+  begin
+    HandleLog('DIAGNOSIS: DwDevGuard is attached to the disk storage stack ' +
+      'and is the most likely component denying the raw write.', llError);
+    HandleLog('Evidence: raw WriteFile failed while Windows read-only and ' +
+      'removable-media policy checks above did not report a write lock.', llError);
+    HandleLog('RESOLUTION: ask the Dr.Web administrator to add ImageWriter.exe ' +
+      '(and ImageWriterPro.exe/ImageWriterSvc.exe when used) to the trusted ' +
+      'applications or raw-removable-media allow list.', llWarning);
+  end
+  else if AcronisAttachedToStorageStack and (ErrorCode = ERROR_ACCESS_DENIED) then
+  begin
+    HandleLog('DIAGNOSIS: Acronis Storage Filter Management is attached to ' +
+      'the disk stack and is a likely source of the raw-write denial.', llError);
+    HandleLog('Evidence: no Windows write-protect policy was found, but a ' +
+      'third-party boot storage filter is present when WriteFile is denied.', llError);
+    HandleLog('RESOLUTION: add ImageWriter.exe (and ImageWriterPro.exe/' +
+      'ImageWriterSvc.exe when used) to the Acronis Active Protection process ' +
+      'whitelist or protection-plan exclusions, then apply the policy/restart.', llWarning);
+    HandleLog('DIAGNOSTIC TEST ONLY: temporarily stop AcronisActiveProtectionService, ' +
+      'retry one write, then start the service again. Do not leave ransomware ' +
+      'protection disabled.', llWarning);
+  end
+  else if HasDwDevGuard then
+  begin
+    HandleLog('Detected registered Dr.Web device-control driver DwDevGuard. ' +
+      'It can block low-level sector writes even for Administrator and SYSTEM.', llError);
+    HandleLog('Ask the Dr.Web administrator to allow low-level disk access for ' +
+      'ImageWriter.exe/ImageWriterPro.exe or for this USB device.', llWarning);
+  end
+  else if HasDwProt or HasSpiderG3 then
+  begin
+    HandleLog('Detected Dr.Web protection components. They may enforce the ' +
+      'raw-disk write denial; check their central policy and event log.', llWarning);
+    HandleLog('RESOLUTION: ask the Dr.Web administrator to add ImageWriter ' +
+      'to trusted applications or allow raw removable-media writes.', llWarning);
+  end
+  else if (ThirdPartyStackFilters <> '') and (ErrorCode = ERROR_ACCESS_DENIED) then
+  begin
+    HandleLog('DIAGNOSIS: raw write was denied while third-party disk filters ' +
+      'are attached: ' + ThirdPartyStackFilters, llWarning);
+    HandleLog('RESOLUTION: use the security/backup product console to add ' +
+      'ImageWriter to its application exclusions. If unavailable, ask its ' +
+      'administrator or vendor support to allow raw removable-media writes.', llWarning);
+  end
+  else if ErrorCode = ERROR_ACCESS_DENIED then
+  begin
+    HandleLog('The storage stack denied a raw sector write. Check endpoint ' +
+      'security/DLP filters, removable-media policy, and device firmware.', llWarning);
+    HandleLog('RESOLUTION: add ImageWriter to the endpoint-security exclusion ' +
+      'or allow list, then retry. Do not disable protection permanently.', llWarning);
+  end;
+end;
+
 procedure TMainForm.HandleLog(S: string; Level: TLogLevel = llInfo);
 var
   timestamp, levelStr, LogLine: string;
   color: TColor;
   lvlClass, lineClass, bodyHtml: string;
+  QueuedLog: PQueuedLogMessage;
 begin
   timestamp := FormatDateTime('yyyy-mm-dd hh:nn:ss', Now);
   GetLogLevelFormat(Level, levelStr, color);
   LogLine := '[' + timestamp + '] ' + levelStr + ' ' + S;
 
-  // Background thread: HtmlLog is not thread-safe.
-  // Write to file only and return without touching the UI.
+  // HtmlLog is not thread-safe. Post each worker message to the form instead
+  // of using Synchronize: VCL dispatches this immediately while scanning,
+  // whereas synchronized calls can remain queued until the scan finishes.
   if GetCurrentThreadId <> MainThreadID then
   begin
-    WriteLogToFile(LogLine);
+    New(QueuedLog);
+    QueuedLog^.Text := S;
+    QueuedLog^.Level := Level;
+    if not PostMessage(Handle, WM_LOG_MESSAGE, WPARAM(QueuedLog), 0) then
+    begin
+      // The form may be closing. Preserve the diagnostic in the file even
+      // when no UI message can be delivered.
+      WriteLogToFile(LogLine);
+      Dispose(QueuedLog);
+    end;
     Exit;
   end;
 
@@ -1834,10 +2300,9 @@ begin
 end;
 
 
-procedure TMainForm.HandleLogSimple(S: string);
+procedure TMainForm.HandleLogFromUtils(const S: string; Level: TLogLevel);
 begin
-  // Wrapper for SetDebug compatibility - uses llInfo for operation statistics
-  HandleLog(S, llInfo);
+  HandleLog(S, Level);
 end;
 
 procedure TMainForm.ButtonBrowseClick(Sender: TObject);
@@ -1908,20 +2373,13 @@ procedure TMainForm.ComboDeviceChange(Sender: TObject);
 var
   devPath, letters: string;
   idx, p1, p2: Integer;
-  diskSize: Int64;
-  diskNum: Integer;
-  deviceInfoHelper: TDeviceInfoHelper;
-  HealthInfo: TDeviceHealthInfo;
-  TooltipText: string;
 begin
   if ComboDevice.ItemIndex < 0 then
     Exit;
 
   devPath := GetDevicePath(ComboDevice.ItemIndex);
   
-  // Extract disk number from combo text
   idx := ComboDevice.ItemIndex;
-  diskNum := ExtractDiskNumberFromCombo(idx);
   
   // Extract letters from combo text like "#0 [E:2G]"
   if idx >= 0 then
@@ -1932,48 +2390,14 @@ begin
     begin
       letters := Copy(ComboDevice.Items[idx], p1 + 1, p2 - p1 - 1);
       HandleLog('Selected device: ' + letters + ': -> ' + devPath, llInfo);
-      
-      // Run health/WMI analysis for this disk on first selection (lazy init)
-      if FHealthManager.GetStatus(diskNum) = dhsUnknown then
-        GetDiskInfoWMI(diskNum);
 
-      // Update device info label
+      // These queries used to run on every selection. On systems with storage
+      // filters they take 20+ seconds each; GetVolumeInformation can wait
+      // indefinitely. Device selection must be immediate, so diagnostics are
+      // now explicitly initiated by the Health Report command.
       UpdateDeviceInfo;
-      
-      // Get disk size and analyze partitions
-      diskSize := GetPhysicalDiskSize(devPath);
-      if diskSize > 0 then
-        ShowAllPartitions(devPath, diskSize);
-      
-      // Show mounted filesystems using DeviceInfoHelper
-      deviceInfoHelper := TDeviceInfoHelper.Create(LogForUIHelper);
-      try
-        deviceInfoHelper.ShowMountedFilesystems(letters);
-      finally
-        deviceInfoHelper.Free;
-      end;
-      
-      // Обновить Tooltip с health информацией
-      if (diskNum >= 0) and (diskNum <= 9) then
-      begin
-        HealthInfo := FHealthManager.GetHealthInfo(diskNum);
-        TooltipText := TDeviceHealthManager.StatusIcon(HealthInfo.Status) + ' ' + HealthInfo.Model;
-        if HealthInfo.LastCheckTime > 0 then
-        begin
-          TooltipText := TooltipText + #13#10 +
-                        'Health: ' + TDeviceHealthManager.StatusIcon(HealthInfo.Status) + ' ';
-          if HealthInfo.Status = dhsHealthy then
-            TooltipText := TooltipText + 'Healthy'
-          else if HealthInfo.Status = dhsWarning then
-            TooltipText := TooltipText + IntToStr(HealthInfo.WarningCount) + ' warnings'
-          else if HealthInfo.Status = dhsCritical then
-            TooltipText := TooltipText + IntToStr(HealthInfo.CriticalCount) + ' CRITICAL issues';
-        end;
-        ComboDevice.Hint := TooltipText;
-        
-        // Перерисовать ComboBox с обновлённой иконкой
-        ComboDevice.Invalidate;
-      end;
+      HandleLog('Automatic WMI, SMART, partition and mounted-filesystem ' +
+        'probing skipped; click Health Report to run diagnostics.', llDebug);
     end;
   end;
 
@@ -2166,6 +2590,8 @@ begin
         HandleLog('Disk size from service: ' + TFileOperations.BytesToHuman(Result) + ' (' + IntToStr(Result) + ' bytes)', llDebug);
         Exit;
       end;
+      HandleLog('Service could not determine the size of ' + DevicePath +
+        '; response: ' + Response, llWarning);
     except
       on E: Exception do
         HandleLog('Error getting disk size from service: ' + E.Message, llError);
@@ -2357,7 +2783,7 @@ begin
   if FOperationSuccess then
     AddFormattedLogMessage('=== Operation completed successfully ===', clGreen)
   else
-    AddFormattedLogMessage('=== Operation failed ===', clRed);
+    HandleLog('=== Operation failed ===', llError);
 
   StatusBar.Panels[0].Text := '';
   StatusBar.Panels[1].Text := '';
@@ -2371,6 +2797,7 @@ var
   devicePath, inFile: string;
   diskSize: Int64;
   isWriteMode: Boolean;
+  OldBlockSize, TotalBytes, NewCount: Int64;
   uiHelper: TUIHelper;
 begin
   // Safety check for UI components
@@ -2389,7 +2816,7 @@ begin
   inFile := Trim(EditIn.Text);
   
   // Get disk size
-  if devicePath <> '' then
+  if (devicePath <> '') and not FScanning then
     diskSize := GetPhysicalDiskSize(devicePath)
   else
     diskSize := 0;
@@ -2404,6 +2831,31 @@ begin
   finally
     uiHelper.Free;
   end;
+
+  {$IFDEF IMAGEWRITER_PRO}
+  // The named-pipe protocol carries one complete Unicode string per block and
+  // is deliberately capped at 4 MiB. Do not lower the direct elevated writer's
+  // proven 8 MiB block size merely because a service happens to be available.
+  if isWriteMode and Assigned(GServiceWriteClient) and
+     GServiceWriteClient.Connected then
+  begin
+    OldBlockSize := TFileOperations.ParseSize(EditBS.Text, 512);
+    if OldBlockSize > IPC_MAX_IO_BLOCK_SIZE then
+    begin
+      TotalBytes := OldBlockSize * StrToInt64Def(Trim(EditCount.Text), 0);
+      EditBS.Text := IntToStr(IPC_MAX_IO_BLOCK_SIZE);
+      if TotalBytes > 0 then
+      begin
+        NewCount := TotalBytes div IPC_MAX_IO_BLOCK_SIZE;
+        if (TotalBytes mod IPC_MAX_IO_BLOCK_SIZE) <> 0 then
+          Inc(NewCount);
+        EditCount.Text := IntToStr(NewCount);
+      end;
+      HandleLog('Service IPC block size limited to ' +
+        IntToStr(IPC_MAX_IO_BLOCK_SIZE) + ' bytes', llDebug);
+    end;
+  end;
+  {$ENDIF}
 end;
 
 procedure TMainForm.LogForUIHelper(const Msg: string; Level: Integer);
@@ -2425,39 +2877,63 @@ var
   volLink, entry, devPath: string;
   sizeInt: Int64;
   foundCount: Integer;
+  LogicalDrives, DriveBit, StartTick, Elapsed: DWORD;
+  SystemDrive: string;
 begin
   foundCount := 0;
   sizeInt := 0; // Initialize to avoid potential use of uninitialized variable
+  LogicalDrives := GetLogicalDrives;
+  SystemDrive := UpperCase(GetEnvironmentVariable('SystemDrive'));
   HandleLog('Enumerating drive letters A-Z...', llDebug);
   
   for drive := 'A' to 'Z' do
   begin
+    DriveBit := DWORD(1) shl (Ord(drive) - Ord('A'));
+    // Do not probe DOS letters that do not exist.
+    if (LogicalDrives and DriveBit) = 0 then
+      Continue;
+    // The system volume is never a target while fixed disks are hidden. Do not
+    // probe it at all; endpoint filters can make even GetDriveType expensive.
+    if (not FShowFixed) and (Length(SystemDrive) >= 1) and
+       (drive = SystemDrive[1]) then
+      Continue;
+    // QueryDosDevice only reads the object namespace. It is safe for mapped
+    // network letters, whereas GetDriveType may wait for their reconnect.
+    SetLength(devPath, 1024);
+    volLink := drive + ':';
+    if Windows.QueryDosDevice(PChar(volLink), PChar(devPath), 1024) <> 0 then
+      volLink := StrPas(PChar(devPath))
+    else
+      volLink := '';
+
+    // Network shares, CD-ROMs and other non-disk objects cannot be image
+    // targets. Skip them before GetDriveType, eliminating their timeout.
+    if Pos('\Device\Harddisk', volLink) <> 1 then
+      Continue;
+
+    StartTick := GetTickCount;
     driveType := GetDriveType(PChar(drive + ':\\'));
+    Elapsed := GetTickCount - StartTick;
+    if Elapsed >= 500 then
+      HandleLog('GetDriveType(' + drive + ':) took ' +
+        IntToStr(Elapsed) + ' ms', llWarning);
     if driveType in [DRIVE_FIXED, DRIVE_REMOVABLE] then
     begin
       // Skip FIXED drives if checkbox not checked (use captured FShowFixed, thread-safe)
       if (driveType = DRIVE_FIXED) and (not FShowFixed) then
         Continue;
         
-      // QueryDosDevice reads NT namespace only - no media access, instant even
-      // for empty card readers (GetVolumeNameForVolumeMountPoint blocks 10-15 s).
-      SetLength(devPath, 1024);
-      volLink := drive + ':';
-      if Windows.QueryDosDevice(PChar(volLink), PChar(devPath), 1024) <> 0 then
-        volLink := StrPas(PChar(devPath))
-      else
-        volLink := '';
-
-      // GetDiskFreeSpace blocks 10-15 s on empty REMOVABLE drives (no media).
-      // Use 0; actual disk size comes from GetPhysicalDiskSize for FIXED drives.
-      if driveType = DRIVE_FIXED then
-        sizeInt := DriveTotalBytes(drive)
-      else
-        sizeInt := 0;
+      // Do not call GetDiskFreeSpace here. USB media can report DRIVE_FIXED,
+      // and the call blocked this scan for 17 seconds on the Kingston drive.
+      // Exact physical capacity is checked immediately before an operation.
+      sizeInt := 0;
 
       entry := drive + '|' + volLink + '|' + IntToStr(sizeInt);
       List.Add(entry);
-      HandleLog('Found drive ' + drive + ': -> ' + volLink + ' (' + TFileOperations.BytesToHuman(sizeInt) + ')', llDebug);
+      // The drive letter has no trustworthy capacity by itself. The actual
+      // mapped extent is logged after it is associated with PhysicalDriveN.
+      HandleLog('Found mounted drive ' + drive + ': -> ' + volLink +
+        '; capacity pending disk mapping', llDebug);
       Inc(foundCount);
     end;
   end;
@@ -2541,7 +3017,10 @@ begin
         if (h <> INVALID_HANDLE_VALUE) and GetDiskExtents(h, devPath, off, ln) then
         begin
           if ln > 0 then
-            sizeInt := ln;
+            // This is the end of the mapped range, not the physical-disk
+            // capacity. It avoids presenting the largest single partition as
+            // the size of a multi-partition device.
+            sizeInt := off + ln;
           HandleLog('Drive ' + drive + ': GetDiskExtents -> ' + devPath + ' (offset: ' + IntToStr(off) + ', length: ' + IntToStr(ln) + ')', llDebug);
           p1 := Pos('Harddisk', devPath);
           if p1 > 0 then
@@ -2568,7 +3047,8 @@ begin
       begin
         mapLetters.Values[numStr] := driveStr;
         mapSize.Values[numStr] := IntToStr(sizeInt);
-        HandleLog('Mapped disk #' + numStr + ' -> drive ' + driveStr + ' (' + TFileOperations.BytesToHuman(sizeInt) + ')', llDebug);
+        HandleLog('Mapped drive ' + driveStr + ': to PhysicalDrive' + numStr +
+          '; mapped range reaches: ' + TFileOperations.BytesToHuman(sizeInt), llDebug);
       end
       else
       begin
@@ -2577,7 +3057,8 @@ begin
         existingSize := StrToInt64Def(mapSize.Values[numStr], 0);
         if sizeInt > existingSize then
           mapSize.Values[numStr] := IntToStr(sizeInt);
-        HandleLog('Updated disk #' + numStr + ' -> added drive ' + driveStr + ', letters: ' + mapLetters.Values[numStr], llDebug);
+        HandleLog('Mapped additional drive ' + driveStr + ': to PhysicalDrive' +
+          numStr + '; letters: ' + mapLetters.Values[numStr], llDebug);
       end;
     end;
   end;
@@ -2588,7 +3069,8 @@ procedure TMainForm.BuildDeviceComboItems(mapLetters, mapSize: TStringList);
 var
   num, idx: Integer;
   numStr, letters: string;
-  diskSize: Int64;
+  diskSize, mappedRange: Int64;
+  StartTick, Elapsed: DWORD;
 begin
   HandleLog('Building device list...', llDebug);
 
@@ -2601,20 +3083,31 @@ begin
     begin
       letters := mapLetters.Values[numStr];
 
-      // The mapped extent is only the size of one partition, not necessarily
-      // the capacity of the complete device. The disk is known to have media
-      // because at least one mounted extent was mapped above, so query the
-      // physical device for both fixed and removable drives.
+      // A mapped partition range is not the device capacity: unallocated
+      // space and partitions without drive letters would be omitted. Query
+      // the physical drive once so the selector always shows its true size.
+      mappedRange := StrToInt64Def(mapSize.Values[numStr], 0);
+      StartTick := GetTickCount;
       diskSize := GetPhysicalDiskSize('\\?\PhysicalDrive' + numStr);
-      if diskSize <= 0 then
-      begin
-        diskSize := StrToInt64Def(mapSize.Values[numStr], 0);
-        HandleLog('Physical size unavailable for PhysicalDrive' + numStr +
-          '; using largest mapped partition extent', llDebug);
-      end;
+      Elapsed := GetTickCount - StartTick;
+      if Elapsed >= 500 then
+        HandleLog('PhysicalDrive' + numStr + ' capacity query took ' +
+          IntToStr(Elapsed) + ' ms', llWarning);
 
-      ComboDevice.Items.Add('#' + numStr + ' [' + letters + ':' + BytesShort(diskSize) + ']');
-      HandleLog('Added to list: PhysicalDrive' + numStr + ' [' + letters + '] ' + TFileOperations.BytesToHuman(diskSize), llDebug);
+      if diskSize > 0 then
+      begin
+        ComboDevice.Items.Add('#' + numStr + ' [' + letters + ':' +
+          BytesShort(diskSize) + ']');
+        HandleLog('Device available: PhysicalDrive' + numStr + ' [' + letters +
+          ':] — physical capacity ' + TFileOperations.BytesToHuman(diskSize), llDebug);
+      end
+      else
+      begin
+        ComboDevice.Items.Add('#' + numStr + ' [' + letters + ':>=' +
+          BytesShort(mappedRange) + ']');
+        HandleLog('PhysicalDrive' + numStr + ' capacity query failed; showing ' +
+          'mapped range at least ' + TFileOperations.BytesToHuman(mappedRange), llWarning);
+      end;
       // Health analysis deferred to ComboDeviceChange (lazy, per-selection)
     end;
   end;
@@ -2695,6 +3188,20 @@ begin
   FreeAndNil(FScanList);
   FreeAndNil(FScanMapLetters);
   FreeAndNil(FScanMapSize);
+end;
+
+procedure TMainForm.WMLogMessage(var Msg: TMessage);
+var
+  QueuedLog: PQueuedLogMessage;
+begin
+  QueuedLog := PQueuedLogMessage(Msg.WParam);
+  if QueuedLog = nil then
+    Exit;
+  try
+    HandleLog(QueuedLog^.Text, QueuedLog^.Level);
+  finally
+    Dispose(QueuedLog);
+  end;
 end;
 
 function TMainForm.BuildWriteConfirmationMessage(const ImageFile, DeviceName: string): string;
@@ -2919,7 +3426,7 @@ begin
   end
   else
   begin
-    AddFormattedLogMessage('=== Operation failed ===', clRed);
+    HandleLog('=== Operation failed ===', llError);
     // Play error sound
     MessageBeep(MB_ICONERROR);
   end;
@@ -2936,6 +3443,10 @@ end;
 
 procedure TMainForm.ThreadCompleted(Sender: TObject);
 begin
+  // TDDThread has finished (including an I/O error path). Clear this before
+  // any UI finalization so the Start button is never left as Cancel/Stop.
+  FOperationInProgress := False;
+
   // Restore volume after write
   if FIsWriteMode and (FDevicePath <> '') then
     RestoreVolume(FDevicePath);
@@ -3238,6 +3749,17 @@ begin
   if blockSize <= 0 then
   begin
     HandleLog('Invalid block size', llError);
+    Exit;
+  end;
+
+  // Service-backed writes transfer each block through the IPC pipe. Validate
+  // its protocol limit before volumes are locked, including values entered
+  // manually or retained in the application settings.
+  if Assigned(GServiceWriteClient) and GServiceWriteClient.Connected and
+     (blockSize > IPC_MAX_IO_BLOCK_SIZE) then
+  begin
+    HandleLog(Format('Block size exceeds the service limit of %d bytes',
+      [IPC_MAX_IO_BLOCK_SIZE]), llError);
     Exit;
   end;
   
@@ -3745,20 +4267,20 @@ begin
     devicePath := inFile;
 
   count := StrToInt64Def(EditCount.Text, -1);
-  HandleLog('Count from EditCount.Text: ' + IntToStr(count), llDebug);
+  HandleLog('Requested block count: ' + IntToStr(count), llDebug);
   
   // CRITICAL FIX: Recalculate count based on FILE size, not device size
   // This ensures progress bar shows correct percentage
   if isWriteMode and (inFile <> '') and FileExists(inFile) and not IsGZipFile(inFile) and not IsZipFile(inFile) then
   begin
     fileSize := GetFileSize64(inFile);
-    HandleLog('File size: ' + TFileOperations.BytesToHuman(fileSize) + ' (' + IntToStr(fileSize) + ' bytes)', llInfo);
     if fileSize > 0 then
     begin
       count := fileSize div blockSize;
       if (fileSize mod blockSize) <> 0 then
         Inc(count);
-      HandleLog('Recalculated count based on file size: ' + IntToStr(count) + ' blocks', llInfo);
+      HandleLog('Block count recalculated from source-file size: ' +
+        IntToStr(count) + ' blocks', llDebug);
     end;
   end;
   
@@ -3891,6 +4413,12 @@ begin
   Result := True; // Proceed by default
   
   deviceSize := GetPhysicalDiskSize(devicePath);
+  if deviceSize > 0 then
+    HandleLog('Verified physical target capacity: ' +
+      TFileOperations.BytesToHuman(deviceSize) + ' (' + IntToStr(deviceSize) +
+      ' bytes)', llDebug)
+  else
+    HandleLog('Could not verify physical target capacity before writing', llWarning);
   if (deviceSize > 0) and (fileSize > 0) and (fileSize > deviceSize) then
   begin
     HandleLog('Image file is larger than target device', llWarning);
@@ -3974,7 +4502,6 @@ begin
     // Pro version: try to connect to Windows Service first (no UAC required)
     if ConnectToService then
     begin
-      HandleLog('Connected to ImageWriter Pro Service', llInfo);
       // Service will handle privileged operations via IPC
       // Continue execution - StreamingCopyToDevice will use service
     end
@@ -4433,6 +4960,7 @@ var
   TotalProcessed: Int64;
   LastError: DWORD;
   ReachedEOF: Boolean;
+  SummaryLevel: TLogLevel;
 begin
   Result := False;
 
@@ -4442,6 +4970,20 @@ begin
     if Assigned(AppMainForm) then
       AppMainForm.HandleLog('Using ImageWriter Pro Service for write operation', llInfo);
     Result := GServiceWriteClient.WriteToDevice(OutFileName, InStream, BlockSize);
+    if Assigned(AppMainForm) then
+    begin
+      if Result then
+        SummaryLevel := llInfo
+      else
+        SummaryLevel := llWarning;
+      AppMainForm.HandleLog('Service copy summary: blocks=' +
+        IntToStr(GServiceWriteClient.LastBlocksTransferred) +
+        '; bytes=' + TFileOperations.BytesToHuman(
+          GServiceWriteClient.LastBytesTransferred) +
+        '; duration=' + IntToStr(GServiceWriteClient.LastDurationMS) + ' ms' +
+        '; result=' + IfThen(Result, 'success', 'failed'),
+        SummaryLevel);
+    end;
     if not Result and Assigned(AppMainForm) then
       AppMainForm.HandleLog('Service write failed: ' + GServiceWriteClient.LastError, llError);
     Exit;
@@ -4455,7 +4997,11 @@ begin
 
   if Assigned(AppMainForm) then
     AppMainForm.HandleLog('Opening device for writing: ' + OutFileName, llDebug);
-  OutHandle := CreateFile(PChar(OutFileName), GENERIC_WRITE, 0, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+  // PhysicalDrive is a raw block device.  Request read/write access together:
+  // several storage filters reject a write-only raw handle at WriteFile time,
+  // although CreateFile itself succeeds.
+  OutHandle := CreateFile(PChar(OutFileName), GENERIC_READ or GENERIC_WRITE,
+    0, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
   if OutHandle = INVALID_HANDLE_VALUE then
   begin
     LastError := GetLastError;
@@ -4466,7 +5012,7 @@ begin
 
   if Assigned(AppMainForm) then
   begin
-    AppMainForm.HandleLog('Device opened successfully', llDebug);
+    AppMainForm.HandleLog('Device opened successfully (requested access: GENERIC_READ | GENERIC_WRITE)', llDebug);
     AppMainForm.HandleLog('Block size: ' + IntToStr(BlockSize) + ' bytes', llDebug);
     AppMainForm.HandleLog('Total size to write: ' + TFileOperations.BytesToHuman(TotalSize), llDebug);
   end;
@@ -4511,7 +5057,8 @@ begin
         LastError := GetLastError;
         if Assigned(AppMainForm) then
         begin
-          AppMainForm.HandleLog('WriteFile failed. Error code: ' + IntToStr(LastError), llError);
+          AppMainForm.HandleLog('WriteFile failed. Win32 error ' +
+            IntToStr(LastError) + ': ' + SysErrorMessage(LastError), llError);
           AppMainForm.HandleLog('Total written before error: ' + TFileOperations.BytesToHuman(TotalProcessed), llInfo);
         end;
         Break;

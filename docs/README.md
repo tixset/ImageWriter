@@ -1,4 +1,4 @@
-# ImageWriter 2.3.0 User and Architecture Guide
+# ImageWriter 2.4.0.0 User and Architecture Guide
 
 [Русская версия](README.ru.md) · [Repository overview](../README.md) · [Build guide](../BUILD_CONFIGURATION.md)
 
@@ -111,7 +111,7 @@ or external 7-Zip where required.
 
 ## CLI status
 
-The CLI exposes `--list`, `--read`, `--write`, `--verify`, `--help`, and `--version`. In 2.3.0, only listing/help/version should be treated as stable automation interfaces.
+The CLI exposes `--list`, `--read`, `--write`, `--verify`, `--help`, and `--version`. In 2.4.0.0, only listing/help/version should be treated as stable automation interfaces.
 
 Known defects:
 

@@ -126,13 +126,13 @@ CodePage=1251
 [Version Info Keys]
 CompanyName=
 FileDescription=ImageWriter Pro - Enhanced Disk Image Writer
-FileVersion=2.3.0.0
+FileVersion=2.4.0.0
 InternalName=ImageWriterPro
 LegalCopyright=Copyright (c) 2024-2025 Anton Zelenov
 LegalTrademarks=
 OriginalFilename=ImageWriterPro.exe
 ProductName=ImageWriter Pro
-ProductVersion=2.3.0.0
+ProductVersion=2.4.0.0
 Comments=
 [HistoryLists\hlUnitAliases]
 Count=1

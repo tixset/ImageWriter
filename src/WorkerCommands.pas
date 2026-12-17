@@ -29,13 +29,22 @@ procedure ProcessPersistentCommands(Pipe: TIPCPipeServer);
 implementation
 
 uses
-  WinIOCTL, volume, BinFile, Native, PartitionAnalyzer, LogUtils;
+  WinIOCTL, volume, BinFile, Native, PartitionAnalyzer, LogUtils, ElevationHelper;
 
 type
+  TGetDiskAttributes = packed record
+    Version: DWORD;
+    Reserved1: DWORD;
+    Attributes: UInt64;
+  end;
+
   // Groups per-connection handle state together.
   // Serves one connection at a time (nMaxInstances=1), so a single record is sufficient.
   TWorkerContext = record
     DeviceHandle: THandle; // Opened by OPENDEVICE/OPENDEVICEREAD, closed by CLOSEDEVICE
+    TotalBytesWritten: Int64;
+    WriteDiagnostics: string;
+    PrivilegeStatus: string;
     // One lock handle per drive letter. A physical disk can expose several
     // mounted volumes and every lock must stay open until the write finishes.
     VolumeLockHandles: array[0..25] of THandle;
@@ -59,6 +68,9 @@ var
   I: Integer;
 begin
   GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+  GWorkerCtx.TotalBytesWritten := 0;
+  GWorkerCtx.WriteDiagnostics := '';
+  GWorkerCtx.PrivilegeStatus := 'not requested';
   for I := Low(GWorkerCtx.VolumeLockHandles) to High(GWorkerCtx.VolumeLockHandles) do
     GWorkerCtx.VolumeLockHandles[I] := INVALID_HANDLE_VALUE;
 end;
@@ -82,6 +94,100 @@ begin
       CloseHandle(GWorkerCtx.VolumeLockHandles[I]);
       GWorkerCtx.VolumeLockHandles[I] := INVALID_HANDLE_VALUE;
     end;
+end;
+
+function IsDiskWritableWorker(DeviceHandle: THandle; out ErrorCode: DWORD): Boolean; forward;
+
+function ServiceIdentityWorker: string;
+var
+  UserName: array[0..255] of Char;
+  UserNameSize: DWORD;
+begin
+  UserNameSize := Length(UserName);
+  if GetUserName(UserName, UserNameSize) then
+    Result := UserName
+  else
+    Result := '<unknown: Win32 error ' + IntToStr(GetLastError) + '>';
+  Result := Result + '; elevated=' + BoolToStr(IsProcessElevated, True);
+end;
+
+function EnablePrivilegeWorker(const PrivilegeName: string;
+  out ErrorCode: DWORD): Boolean;
+var
+  Token: THandle;
+  Privileges: TTokenPrivileges;
+  PreviousPrivileges: TTokenPrivileges;
+  ReturnLength: DWORD;
+begin
+  Result := False;
+  ErrorCode := ERROR_SUCCESS;
+  Token := 0;
+  if not OpenProcessToken(GetCurrentProcess,
+    TOKEN_QUERY or TOKEN_ADJUST_PRIVILEGES, Token) then
+  begin
+    ErrorCode := GetLastError;
+    Exit;
+  end;
+  try
+    FillChar(Privileges, SizeOf(Privileges), 0);
+    Privileges.PrivilegeCount := 1;
+    if not LookupPrivilegeValue(nil, PChar(PrivilegeName),
+      Privileges.Privileges[0].Luid) then
+    begin
+      ErrorCode := GetLastError;
+      Exit;
+    end;
+    Privileges.Privileges[0].Attributes := SE_PRIVILEGE_ENABLED;
+    SetLastError(ERROR_SUCCESS);
+    FillChar(PreviousPrivileges, SizeOf(PreviousPrivileges), 0);
+    ReturnLength := 0;
+    if not AdjustTokenPrivileges(Token, False, Privileges,
+      SizeOf(PreviousPrivileges), PreviousPrivileges, ReturnLength) then
+    begin
+      ErrorCode := GetLastError;
+      Exit;
+    end;
+    ErrorCode := GetLastError;
+    Result := ErrorCode = ERROR_SUCCESS;
+  finally
+    CloseHandle(Token);
+  end;
+end;
+
+function BuildWriteDiagnostics(DeviceHandle: THandle; const DiskPath: string): string;
+const
+  IOCTL_DISK_GET_DISK_ATTRIBUTES = $000700F0;
+  DISK_ATTRIBUTE_OFFLINE = UInt64(1);
+  DISK_ATTRIBUTE_READ_ONLY = UInt64(2);
+var
+  Attributes: TGetDiskAttributes;
+  BytesReturned, ErrorCode: DWORD;
+  Writable: Boolean;
+  AttributeText: string;
+begin
+  Writable := IsDiskWritableWorker(DeviceHandle, ErrorCode);
+  FillChar(Attributes, SizeOf(Attributes), 0);
+  Attributes.Version := SizeOf(Attributes);
+  BytesReturned := 0;
+  SetLastError(ERROR_SUCCESS);
+  if DeviceIoControl(DeviceHandle, IOCTL_DISK_GET_DISK_ATTRIBUTES,
+    @Attributes, SizeOf(Attributes), @Attributes, SizeOf(Attributes),
+    BytesReturned, nil) then
+  begin
+    AttributeText := 'attributes=0x' + IntToHex(Int64(Attributes.Attributes), 16)
+      + '; readonly=' + BoolToStr((Attributes.Attributes and DISK_ATTRIBUTE_READ_ONLY) <> 0, True)
+      + '; offline=' + BoolToStr((Attributes.Attributes and DISK_ATTRIBUTE_OFFLINE) <> 0, True);
+  end
+  else
+    AttributeText := 'attributes-query=failed (Win32 error ' + IntToStr(GetLastError) + ')';
+
+  Result := 'identity=' + ServiceIdentityWorker + '; path=' + DiskPath
+    + '; handle=GENERIC_READ|GENERIC_WRITE,share=NONE,flags=FILE_ATTRIBUTE_NORMAL'
+    + '; privileges=' + GWorkerCtx.PrivilegeStatus
+    + '; IOCTL_DISK_IS_WRITABLE=' + BoolToStr(Writable, True);
+  if not Writable then
+    Result := Result + ' (Win32 error ' + IntToStr(ErrorCode) + ')';
+  Result := Result + '; ' + AttributeText;
 end;
 
 constructor TPartitionLogCollector.Create;
@@ -304,6 +410,23 @@ begin
     Exit;
   end;
   Result := True;
+end;
+
+// Ask the storage stack whether the media currently accepts writes.  This is
+// distinct from opening the handle: CreateFile can succeed even when an SD
+// adapter, card reader, or filter driver will reject the first WriteFile.
+function IsDiskWritableWorker(DeviceHandle: THandle; out ErrorCode: DWORD): Boolean;
+var
+  BytesReturned: DWORD;
+begin
+  BytesReturned := 0;
+  SetLastError(ERROR_SUCCESS);
+  Result := DeviceIoControl(DeviceHandle, IOCTL_DISK_IS_WRITABLE,
+    nil, 0, nil, 0, BytesReturned, nil);
+  if Result then
+    ErrorCode := ERROR_SUCCESS
+  else
+    ErrorCode := GetLastError;
 end;
 
 // Lock volume with elevated privileges
@@ -580,9 +703,13 @@ var
   DiskPath: string;
   DiskSize: Int64;
   BytesWritten: DWORD;
+  DataBytes: DWORD;
+  ExpectedDataBytes: DWORD;
+  LastErrorCode: DWORD;
   BytesRead: DWORD;
   BlockSz: Int64;
   ReadBuf: Pointer;
+  WriteBuf: Pointer;
   ReadData: string;
   SkipAutoResponse: Boolean;
 begin
@@ -735,22 +862,85 @@ begin
                       GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
                     end;
 
-                    // Open device with admin privileges (service runs as LOCAL SYSTEM)
+                    // Preserve the caller's validated raw-device namespace. The
+                    // direct writer successfully uses \\?\PhysicalDriveN; changing
+                    // it only in the service can route the request through a
+                    // different storage-filter path.
+                    DiskPath := Params[1];
+
+                    if EnablePrivilegeWorker('SeManageVolumePrivilege', LastErrorCode) then
+                      GWorkerCtx.PrivilegeStatus := 'SeManageVolume=enabled'
+                    else
+                      GWorkerCtx.PrivilegeStatus := 'SeManageVolume=failed (Win32 error '
+                        + IntToStr(LastErrorCode) + ')';
+                    if EnablePrivilegeWorker('SeRestorePrivilege', LastErrorCode) then
+                      GWorkerCtx.PrivilegeStatus := GWorkerCtx.PrivilegeStatus
+                        + '; SeRestore=enabled'
+                    else
+                      GWorkerCtx.PrivilegeStatus := GWorkerCtx.PrivilegeStatus
+                        + '; SeRestore=failed (Win32 error '
+                        + IntToStr(LastErrorCode) + ')';
+
+                    // Use the same raw-disk access requested by the direct
+                    // writer. A write-only raw handle can be accepted by
+                    // CreateFile and later rejected by a storage filter.
                     GWorkerCtx.DeviceHandle := CreateFile(
-                      PChar(Params[1]),
-                      GENERIC_WRITE,
-                      0, // Exclusive access
+                      PChar(DiskPath),
+                      GENERIC_READ or GENERIC_WRITE,
+                      0,
                       nil,
                       OPEN_EXISTING,
                       FILE_ATTRIBUTE_NORMAL,
                       0
                     );
 
-                    if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
-                      Response := 'OK'
-                    else
+                    if GWorkerCtx.DeviceHandle = INVALID_HANDLE_VALUE then
                       Response := 'ERROR: Failed to open device. Error: '
-                        + SysErrorMessage(GetLastError);
+                        + SysErrorMessage(GetLastError)
+                    else if not IsDiskWritableWorker(GWorkerCtx.DeviceHandle,
+                      LastErrorCode) then
+                    begin
+                      CloseHandle(GWorkerCtx.DeviceHandle);
+                      GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
+                      if LastErrorCode = ERROR_WRITE_PROTECT then
+                        Response := 'ERROR: Target media is write-protected (Win32 error 19). '
+                          + 'Check the SD-card adapter lock switch or replace the media.'
+                      else if LastErrorCode = ERROR_ACCESS_DENIED then
+                        Response := 'ERROR: The storage driver denied the writable-media probe '
+                          + '(Win32 error 5). This is not a GUI or service-account permission issue.'
+                      else if (LastErrorCode = ERROR_INVALID_FUNCTION) or
+                              (LastErrorCode = ERROR_NOT_SUPPORTED) then
+                      begin
+                        // Some USB card readers do not implement this optional
+                        // IOCTL. The actual WriteFile remains the authority.
+                        GWorkerCtx.DeviceHandle := CreateFile(PChar(DiskPath),
+                          GENERIC_READ or GENERIC_WRITE,
+                          0, nil,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+                        if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
+                        begin
+                          GWorkerCtx.TotalBytesWritten := 0;
+                          GWorkerCtx.WriteDiagnostics := BuildWriteDiagnostics(
+                            GWorkerCtx.DeviceHandle, DiskPath);
+                          Response := 'OK: Raw-write diagnostics: '
+                            + GWorkerCtx.WriteDiagnostics;
+                        end
+                        else
+                          Response := 'ERROR: Failed to reopen device after writable-media probe. Error: '
+                            + SysErrorMessage(GetLastError);
+                      end
+                      else
+                        Response := 'ERROR: Writable-media probe failed (Win32 error '
+                          + IntToStr(LastErrorCode) + '): ' + SysErrorMessage(LastErrorCode);
+                    end
+                    else
+                    begin
+                      GWorkerCtx.TotalBytesWritten := 0;
+                      GWorkerCtx.WriteDiagnostics := BuildWriteDiagnostics(
+                        GWorkerCtx.DeviceHandle, DiskPath);
+                      Response := 'OK: Raw-write diagnostics: '
+                        + GWorkerCtx.WriteDiagnostics;
+                    end;
                   end;
                 end
                 else
@@ -854,6 +1044,20 @@ begin
                 // We need to read the next message from the pipe
                 if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
                 begin
+                  if Params.Count < 2 then
+                  begin
+                    Response := 'ERROR: Missing byte count for write block';
+                    Pipe.SendMessage(ipcResponse, Response);
+                    Continue;
+                  end;
+                  ExpectedDataBytes := StrToIntDef(Params[1], 0);
+                  if (ExpectedDataBytes = 0) or
+                     (ExpectedDataBytes > IPC_MAX_IO_BLOCK_SIZE) then
+                  begin
+                    Response := 'ERROR: Invalid write-block byte count: ' + Params[1];
+                    Pipe.SendMessage(ipcResponse, Response);
+                    Continue;
+                  end;
                   // Send acknowledgment that we're ready for data
                   Pipe.SendMessage(ipcResponse, 'READY');
                   
@@ -865,20 +1069,45 @@ begin
                       // Write binary data to device
                       if Length(Data) > 0 then
                       begin
-                        // Data is AnsiString containing binary bytes
-                        // Write it directly to the device handle
+                        // IPC transports raw bytes packed in a Unicode string.
+                        // The command carries the original byte count: do not
+                        // write Length(Data) * SizeOf(Char), which includes
+                        // padding and used to double every 4 MiB block.
                         BytesWritten := 0;
-                        if WriteFile(GWorkerCtx.DeviceHandle, Data[1], Length(Data), BytesWritten, nil) then
+                        DataBytes := ExpectedDataBytes;
+                        if DataBytes > DWORD(Length(Data) * SizeOf(Char)) then
                         begin
-                          if BytesWritten = DWORD(Length(Data)) then
-                            Response := 'OK:' + IntToStr(BytesWritten)
+                          Response := 'ERROR: Write payload is shorter than its declared byte count';
+                          Pipe.SendMessage(ipcResponse, Response);
+                          Continue;
+                        end;
+                        GetMem(WriteBuf, DataBytes);
+                        try
+                          Move(Data[1], WriteBuf^, DataBytes);
+                          if WriteFile(GWorkerCtx.DeviceHandle, WriteBuf^, DataBytes, BytesWritten, nil) then
+                          begin
+                            GWorkerCtx.TotalBytesWritten := GWorkerCtx.TotalBytesWritten + BytesWritten;
+                            if BytesWritten = DataBytes then
+                              Response := 'OK:' + IntToStr(BytesWritten)
+                            else
+                              Response := 'ERROR: Partial write at offset '
+                                + IntToStr(GWorkerCtx.TotalBytesWritten - BytesWritten)
+                                + '. Written: ' + IntToStr(BytesWritten) + ' of '
+                                + IntToStr(DataBytes);
+                          end
                           else
-                            Response := 'ERROR: Partial write. Written: ' + IntToStr(BytesWritten)
-                              + ' of ' + IntToStr(Length(Data));
-                        end
-                        else
-                          Response := 'ERROR: WriteFile failed. Error: '
-                            + SysErrorMessage(GetLastError);
+                          begin
+                            LastErrorCode := GetLastError;
+                            Response := 'ERROR: WriteFile failed at offset '
+                              + IntToStr(GWorkerCtx.TotalBytesWritten)
+                              + ' (Win32 error '
+                              + IntToStr(LastErrorCode) + '): '
+                              + SysErrorMessage(LastErrorCode) + '. Diagnostics: '
+                              + GWorkerCtx.WriteDiagnostics;
+                          end;
+                        finally
+                          FreeMem(WriteBuf);
+                        end;
                       end
                       else
                         Response := 'ERROR: Empty data block';
@@ -902,10 +1131,16 @@ begin
                 // Close device handle
                 if GWorkerCtx.DeviceHandle <> INVALID_HANDLE_VALUE then
                 begin
-                  FlushFileBuffers(GWorkerCtx.DeviceHandle);
+                  if FlushFileBuffers(GWorkerCtx.DeviceHandle) then
+                    Response := 'OK: Raw disk handle flushed and closed.'
+                  else
+                  begin
+                    LastErrorCode := GetLastError;
+                    Response := 'ERROR: FlushFileBuffers failed (Win32 error ' +
+                      IntToStr(LastErrorCode) + '): ' + SysErrorMessage(LastErrorCode);
+                  end;
                   CloseHandle(GWorkerCtx.DeviceHandle);
                   GWorkerCtx.DeviceHandle := INVALID_HANDLE_VALUE;
-                  Response := 'OK';
                 end
                 else
                   Response := 'OK'; // Already closed

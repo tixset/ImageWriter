@@ -29,6 +29,9 @@ const
   // Named Pipe MUST use Global\ prefix for cross-session communication.
   // This matches the pipe name used by ImageWriterSvc.exe.
   SERVICE_PIPE_NAME = '\\.\pipe\Global\ImageWriterPro_Service';
+  // A security/storage filter can hold a raw 4 MiB WriteFile longer than the
+  // generic command timeout. Keep the pipe transaction valid while it does.
+  SERVICE_WRITE_RESPONSE_TIMEOUT_MS = 120000;
 
 type
   TWriteProgressEvent = procedure(BytesWritten: Int64) of object;
@@ -38,6 +41,10 @@ type
     FPipe: TObject;  // TIPCPipeClient, but declared as TObject to avoid IFDEF in interface
     FConnected: Boolean;
     FLastError: string;
+    FLastDiagnostic: string;
+    FLastBytesTransferred: Int64;
+    FLastBlocksTransferred: Int64;
+    FLastDurationMS: DWORD;
     FOnProgress: TWriteProgressEvent;
     FCancelRequested: Boolean;
   public
@@ -47,6 +54,13 @@ type
     procedure Disconnect;
     property Connected: Boolean read FConnected;
     property LastError: string read FLastError;
+    // Non-fatal service state transitions observed during the last operation.
+    property LastDiagnostic: string read FLastDiagnostic;
+    // Transfer statistics for the most recently completed service operation.
+    // They are useful for the GUI log and remain meaningful after an error.
+    property LastBytesTransferred: Int64 read FLastBytesTransferred;
+    property LastBlocksTransferred: Int64 read FLastBlocksTransferred;
+    property LastDurationMS: DWORD read FLastDurationMS;
     function SendCommand(const Command: string; out Response: string;
       TimeoutMS: DWORD = 30000): Boolean;
     function Ping: Boolean;
@@ -70,7 +84,7 @@ implementation
 
 {$IFDEF IMAGEWRITER_PRO}
 uses
-  IPCPipe, WinSvc, ShellAPI, SecurityUtils;
+  IPCPipe, WinSvc, ShellAPI, SecurityUtils, LogUtils;
 
 // Redeclare StartService - Unicode variant (Delphi 12: Char = WideChar)
 function ServiceStart(hService: SC_HANDLE; dwNumServiceArgs: DWORD;
@@ -84,6 +98,10 @@ begin
   FPipe := TIPCPipeClient.Create(SERVICE_PIPE_NAME);
   FConnected := False;
   FLastError := '';
+  FLastDiagnostic := '';
+  FLastBytesTransferred := 0;
+  FLastBlocksTransferred := 0;
+  FLastDurationMS := 0;
 end;
 
 destructor TServiceClient.Destroy;
@@ -237,9 +255,17 @@ var
   DataStr: string;
   ReachedEOF: Boolean;
   WriteError: string;
+  StartTick: DWORD;
+  ProtocolSynchronized: Boolean;
 begin
   Result := False;
   FLastError := '';
+  FLastDiagnostic := '';
+  FLastBytesTransferred := 0;
+  FLastBlocksTransferred := 0;
+  FLastDurationMS := 0;
+  StartTick := GetTickCount;
+  ProtocolSynchronized := True;
 
   if not FConnected then
   begin
@@ -263,6 +289,9 @@ begin
     FLastError := Response;
     Exit;
   end;
+  FLastDiagnostic := Copy(Response, 4, MaxInt);
+  TLogUtils.Debug('Service opened raw output device: ' + DevicePath +
+    '; ' + FLastDiagnostic);
 
   FCancelRequested := False;
 
@@ -290,9 +319,16 @@ begin
         Break;
       end;
 
+      // A Delphi string is UTF-16, while this payload is raw bytes.  Pack two
+      // bytes per character and tell the service the exact byte count.  Using
+      // BytesRead as the string length made the service write every block
+      // twice and corrupted the target image.
       // Send WRITEDATA command
-      if not SendCommand('WRITEDATA', Response) then
+      if not SendCommand('WRITEDATA|' + IntToStr(BytesRead), Response) then
+      begin
+        ProtocolSynchronized := False;
         Break;
+      end;
 
       // Wait for READY response
       if Response <> 'READY' then
@@ -302,25 +338,31 @@ begin
       end;
 
       // Send binary data block as ipcData
-      SetLength(DataStr, BytesRead);
+      SetLength(DataStr, (BytesRead + SizeOf(Char) - 1) div SizeOf(Char));
       Move(Buffer^, DataStr[1], BytesRead);
 
       if not TIPCPipeClient(FPipe).SendMessage(ipcData, DataStr) then
       begin
         FLastError := 'The service connection closed while sending a data block.';
+        ProtocolSynchronized := False;
         Break;
       end;
 
       // Wait for write confirmation
-      if not TIPCPipeClient(FPipe).ReceiveMessage(MsgType, Response, 30000) then
+      if not TIPCPipeClient(FPipe).ReceiveMessage(MsgType, Response,
+        SERVICE_WRITE_RESPONSE_TIMEOUT_MS) then
       begin
-        FLastError := 'Timed out waiting for the service to write a data block.';
+        FLastError := 'Timed out after ' +
+          IntToStr(SERVICE_WRITE_RESPONSE_TIMEOUT_MS div 1000) +
+          ' seconds waiting for the service to write a data block.';
+        ProtocolSynchronized := False;
         Break;
       end;
 
       if MsgType <> ipcResponse then
       begin
         FLastError := 'Unexpected service response while writing data.';
+        ProtocolSynchronized := False;
         Break;
       end;
 
@@ -331,6 +373,12 @@ begin
       end;
 
       Inc(TotalProcessed, BytesRead);
+      FLastBytesTransferred := TotalProcessed;
+      Inc(FLastBlocksTransferred);
+
+      if FLastBlocksTransferred = 1 then
+        TLogUtils.Debug('Service accepted the first data block (' +
+          IntToStr(BytesRead) + ' bytes); transfer is in progress.');
 
       // Notify progress (allows UI update); caller may set FCancelRequested via RequestCancel
       if Assigned(FOnProgress) then
@@ -347,6 +395,19 @@ begin
   // SendCommand clears FLastError, so preserve the actual streaming failure
   // while still making a best-effort attempt to flush and close the device.
   WriteError := FLastError;
+  if not ProtocolSynchronized then
+  begin
+    // A delayed WRITEDATA reply cannot safely be interpreted as a CLOSEDEVICE
+    // reply. Closing the pipe makes the service leave its command loop and
+    // release the raw-device handle in its guaranteed cleanup path.
+    TLogUtils.Warning('Service write protocol lost synchronization; closing the ' +
+      'service connection so the raw-device handle is released.');
+    Disconnect;
+    FLastError := WriteError;
+    FLastDurationMS := GetTickCount - StartTick;
+    Result := False;
+    Exit;
+  end;
   if not SendCommand('CLOSEDEVICE', CloseResponse) then
   begin
     if WriteError = '' then
@@ -354,9 +415,19 @@ begin
   end
   else if (Copy(CloseResponse, 1, 2) <> 'OK') and (WriteError = '') then
     WriteError := CloseResponse;
+  if (Copy(CloseResponse, 1, 2) = 'OK') and (Length(CloseResponse) > 3) then
+  begin
+    if FLastDiagnostic <> '' then
+      FLastDiagnostic := FLastDiagnostic + '; ';
+    FLastDiagnostic := FLastDiagnostic + Copy(CloseResponse, 4, MaxInt);
+    TLogUtils.Debug('Service closed raw output device: ' +
+      Copy(CloseResponse, 4, MaxInt));
+  end;
   FLastError := WriteError;
+  FLastDurationMS := GetTickCount - StartTick;
 
-  Result := (TotalProcessed > 0) and ReachedEOF and not FCancelRequested;
+  Result := (TotalProcessed > 0) and ReachedEOF and not FCancelRequested and
+    (FLastError = '');
   if not Result and (FLastError = '') then
   begin
     if FCancelRequested then
@@ -635,6 +706,10 @@ begin
   FPipe := nil;
   FConnected := False;
   FLastError := '';
+  FLastDiagnostic := '';
+  FLastBytesTransferred := 0;
+  FLastBlocksTransferred := 0;
+  FLastDurationMS := 0;
 end;
 
 destructor TServiceClient.Destroy;
@@ -690,6 +765,11 @@ end;
 function TServiceClient.WriteToDevice(const DevicePath: string; Data: TStream;
   BlockSize: Int64): Boolean;
 begin
+  FLastDiagnostic := '';
+  FLastError := 'Service not available in this version';
+  FLastBytesTransferred := 0;
+  FLastBlocksTransferred := 0;
+  FLastDurationMS := 0;
   Result := False;
 end;
 

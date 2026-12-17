@@ -9,7 +9,7 @@ projects.
 The GUI executables embed 32-bit `zlib1.dll`, `libbz2.dll`, and `liblzma.dll` as
 `RCDATA` in `resources.RES` and `resources_pro.RES`.
 
-ImageWriter 2.3.0 does not load executable code from `%LOCALAPPDATA%`, the portable
+ImageWriter 2.4.0.0 does not load executable code from `%LOCALAPPDATA%`, the portable
 executable directory, `lib/`, or `PATH`. During elevated Pro installation the
 embedded DLLs are written atomically to:
 
@@ -42,9 +42,11 @@ SHA-256 values:
 | `libbz2.dll` | `da25db24809479051d980be5e186926dd53233a76dfe357a455387646befca76` |
 | `liblzma.dll` | `d29e32d5127169b7df659e2c16fcf5d152c07aa02ad314aa90811e48e31a64a4` |
 
-Maintainers updating these files must use reviewed 32-bit binaries, regenerate the
-RC sources, compile both RES files with a Windows resource compiler, and verify the
-embedded versions and hashes before committing generated resources.
+Maintainers updating these files must use reviewed 32-bit binaries and run
+`update_rc.bat`. The script regenerates the RC sources and compiles both RES files
+through Delphi's `cgrc.exe` and the Windows SDK resource compiler; this is needed
+because `brcc32.exe` cannot handle the bundled 256px PNG icon. Verify the embedded
+versions and hashes before committing generated resources.
 
 Do not work around a loading failure by copying DLLs beside an elevated executable.
 Re-run the protected installation and inspect the Windows error reported by the
