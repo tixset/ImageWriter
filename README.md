@@ -20,7 +20,7 @@
 
 ## 📸 Screenshot
 
-![ImageWriter Pro main window](assets/screenshots/main-window.png)
+![ImageWriter Pro main window](docs/screenshots/screenshot_v2.4.0.0.PNG)
 
 ---
 
